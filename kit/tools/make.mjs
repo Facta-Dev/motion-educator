@@ -1,9 +1,10 @@
 // The whole pipeline for one film, in order, stopping at the first step that fails.
 //
-//   node kit/tools/make.mjs films/NAME              storyboard check, voice check, render, mix, measure, share copy
+//   node kit/tools/make.mjs films/NAME              storyboard check, voice check, render, mix, measure, share copy, social pack
 //   node kit/tools/make.mjs films/NAME --draft      the same at 30 fps, for a first look
 //   node kit/tools/make.mjs films/NAME --only 12-16 re-render only the segments that touch 12 s to 16 s, then the rest
 //   node kit/tools/make.mjs films/NAME --jobs 2     render with two browsers (when the machine is shared)
+//   node kit/tools/make.mjs films/NAME --link URL    the link the social copies point at
 //
 // It does not replace looking: stills while building, the contact sheets it writes, and a reviewer who did not
 // build the film (references/review.md).
@@ -21,6 +22,7 @@ const draft = args.includes("--draft");
 const only = args.includes("--only") ? ["--only", args[args.indexOf("--only") + 1]] : [];
 // Passed on to the renderer as given.
 const jobs = args.includes("--jobs") ? ["--jobs", args[args.indexOf("--jobs") + 1]] : [];
+const link = args.includes("--link") ? ["--link", args[args.indexOf("--link") + 1]] : [];
 const sb = JSON.parse(readFileSync(join(film, "storyboard.json"), "utf8"));
 const began = Date.now();
 
@@ -44,4 +46,5 @@ step("measure", "node", [join(kit, "tools", "check.mjs"), film]);
 const finished = existsSync(join(film, "out", `${name}.mp4`)) ? join(film, "out", `${name}.mp4`) : join(film, "out", "picture.mp4");
 const share = join(film, "out", `${name}-share.mp4`);
 step("share copy", "ffmpeg", ["-y", "-loglevel", "error", "-i", finished, "-c:v", "libx264", "-preset", "medium", "-crf", "19", "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", share]);
-console.log(`\ndone in ${((Date.now() - began) / 60000).toFixed(1)} min\n  master  ${finished}\n  share   ${share}\n  sheets  ${join(film, "out", "sheets")}  <- look at every one`);
+step("social pack", "node", [join(kit, "tools", "social.mjs"), film, ...link]);
+console.log(`\ndone in ${((Date.now() - began) / 60000).toFixed(1)} min\n  master  ${finished}\n  share   ${share}\n  social  ${join(film, "social")}\n  sheets  ${join(film, "out", "sheets")}  <- look at every one`);

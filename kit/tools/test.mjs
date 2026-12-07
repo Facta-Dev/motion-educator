@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { sketch } from "./sketch.mjs";
+import { audioFromResponse, estimateWordTimes, languageCodeFor, rateFromMime } from "../audio/vertex.mjs";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const tool = (name) => join(repo, "kit", "tools", name);
@@ -52,6 +53,36 @@ test("the sketcher draws both formats", () => {
   const frame = { at: 0, note: "", draw: [{ glow: [540, 700, 300] }, { title: [540, 800], text: "Why?", size: 120 }, { horizon: [1500] }] };
   assert(sketch(frame, "a").includes('viewBox="0 0 1920 1080"'), "landscape viewBox is wrong");
   assert(sketch(frame, "b", { width: 1080, height: 1920 }).includes('viewBox="0 0 1080 1920"'), "portrait viewBox is wrong");
+});
+
+test("vertex: estimated word times cover the take", () => {
+  const words = estimateWordTimes("Hola, mundo. Esto es una prueba", 6);
+  assert(words.length === 6, `expected 6 words, got ${words.length}`);
+  assert(words[0].start === 0, "the first word does not start at 0");
+  assert(Math.abs(words.at(-1).end - 6) < 1e-9, "the last word does not end at the take's duration");
+  for (let i = 1; i < words.length; i++) assert(words[i].start >= words[i - 1].end - 1e-9, `word ${i} starts before the one before it ends`);
+});
+
+test("vertex: the response yields its audio and its sample rate", () => {
+  const payload = { candidates: [{ content: { parts: [{ inlineData: { mimeType: "audio/L16;codec=pcm;rate=24000", data: Buffer.from("abc").toString("base64") } }] } }] };
+  const { audio, mime } = audioFromResponse(payload);
+  assert(audio.toString() === "abc", "the audio bytes were not decoded");
+  assert(rateFromMime(mime) === 24000, "the sample rate was not read from the mime");
+  assert(languageCodeFor("id") === "id-ID" && languageCodeFor("en") === "en-US" && languageCodeFor("es-AR") === "es-AR" && languageCodeFor("ja") === "ja-JP" && languageCodeFor("zh") === "zh-CN", "the language mapping is wrong");
+  let blocked = false;
+  try {
+    audioFromResponse({ promptFeedback: { blockReason: "SAFETY" }, candidates: [] });
+  } catch (error) {
+    blocked = /SAFETY/.test(error.message);
+  }
+  assert(blocked, "a blocked response did not surface its reason");
+  let truncated = false;
+  try {
+    audioFromResponse({ candidates: [{ finishReason: "MAX_TOKENS", content: { parts: [{ inlineData: { data: Buffer.from("cut").toString("base64") } }] } }] });
+  } catch (error) {
+    truncated = /MAX_TOKENS/.test(error.message);
+  }
+  assert(truncated, "a truncated response with audio was accepted as a take");
 });
 
 for (const example of readdirSync(join(repo, "examples"))) {
@@ -194,6 +225,15 @@ try {
   test("tall: the measurements run on the finished film", () => {
     const out = run("node", [join(workspace, "kit", "tools", "check.mjs"), tall]);
     assert(/decodes cleanly/.test(out) && /LUFS/.test(out), out.trim());
+  });
+
+  test("tall: the social pack is written from the film", () => {
+    run("node", [join(workspace, "kit", "tools", "social.mjs"), tall, "--link", "https://example.com"]);
+    const pack = join(tall, "social");
+    for (const file of ["atoms.md", "youtube.md", "twitter.md", "linkedin.md", "facebook.md", "instagram.md", "tiktok.md", "threads.md", "reddit.md", "medium.md", "whatsapp.md", "calendar.md", "summary.md"]) {
+      assert(existsSync(join(pack, file)), `missing ${file}`);
+    }
+    assert(/example\.com/.test(readFileSync(join(pack, "youtube.md"), "utf8")), "the link is not in the pack");
   });
 
   test("a film in a visual template: the storyboard records it and its stills match the template's paper and ink", () => {

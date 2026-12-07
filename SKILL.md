@@ -68,6 +68,7 @@ Read only the reference your current step needs.
 | The voice: choosing it, performing one take with ElevenLabs, cutting the film to it | `references/voice.md` |
 | Music, sound effects, the mix | `references/sound.md` |
 | Checking the render, independent review | `references/review.md` |
+| Writing the social copies | `references/social.md` |
 
 ## What never bends
 
@@ -161,6 +162,7 @@ perform the whole script as one take, and cut the film to it. The storyboard's t
 ```sh
 node kit/audio/voice.mjs films/NAME --script                       # the take to perform
 node kit/audio/voice.mjs films/NAME --generate                     # with an API key: the take and its word times
+node kit/audio/voice.mjs films/NAME --generate --vertex            # or Gemini TTS on Vertex + Speech-to-Text
 node kit/audio/voice.mjs films/NAME --take AUDIO --words WORDS     # with a speech connector: hand both back
 node kit/audio/voice.mjs films/NAME                                # every shot's time, and the words to listen to
 ```
@@ -217,8 +219,18 @@ disagree.
 
 ### 10. Deliver
 The MP4 (H.264, 1080p60, about -14 LUFS, true peak under -1 dBFS), a lighter copy for sharing, the music-only
-version, the storyboard pages, and a short honest note: what was measured, what was only looked at, what nobody has
-listened to, and what you would do next.
+version, the storyboard pages, the social pack (step 11), and a short honest note: what was measured, what was only
+looked at, what nobody has listened to, and what you would do next.
+
+### 11. The social pack
+The last step is the distribution copy. `node kit/tools/social.mjs films/NAME --link URL` (make.mjs runs it last)
+reads the storyboard, the film's own words and the sourced facts and writes `social/`: the atoms, one draft for
+each network (YouTube, X, LinkedIn, Facebook, Instagram, TikTok, Threads, Reddit, Medium, WhatsApp), a seven-day
+calendar and a summary. The drafts are complete copy, not placeholders; the repurpose agents in `kit/agents/`
+(one per network, plus the general repurpose agent) refine them before a person posts. Every file is a DRAFT: no
+auto-posting, no invented engagement numbers, and the link goes in the first comment or the reply where the
+platform suppresses links. `--link` sets the URL; without it the storyboard's `links[0]` is used. A film that
+ships in two languages gets two packs, one per storyboard.
 
 ## The files of a film
 
@@ -231,6 +243,7 @@ films/NAME/
   film.js             the timeline, built with kit/engine/motion.js
   cues.json           the music bed and every sound, on the film's clock
   voice/              the narration: take.mp3, the time of every word, the cut (voice.json), subtitles.srt
+  social/             the atoms and one draft per network (generated; the repurpose agents refine it)
   out/                renders (never committed)
 ```
 

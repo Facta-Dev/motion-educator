@@ -8,7 +8,7 @@
 // --landscape a 1920x1080 film; without either the template's default (or 1920x1080) is used.
 //
 // Afterwards: cd <workspace> && npm install && bash kit/audio/fetch.sh. Write storyboard.json first.
-import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -46,6 +46,19 @@ if (!existsSync(join(workspace, "package.json"))) {
 if (!existsSync(join(workspace, "templates", "catalog.json"))) {
   cpSync(join(skill, "templates"), join(workspace, "templates"), { recursive: true });
   console.log(`copied the visual templates into ${workspace}`);
+}
+// The social agents travel with the kit too: one per network, so the film's copy can be written in the workspace.
+const agents = join(skill, "kit", "agents");
+if (existsSync(agents)) {
+  const destination = join(workspace, ".claude", "agents");
+  mkdirSync(destination, { recursive: true });
+  let copied = 0;
+  for (const entry of readdirSync(agents)) {
+    if (existsSync(join(destination, entry))) continue;
+    cpSync(join(agents, entry), join(destination, entry), { recursive: true });
+    copied++;
+  }
+  if (copied) console.log(`copied ${copied} social agents into ${destination}`);
 }
 const ignore = join(workspace, ".gitignore");
 if (!existsSync(ignore)) writeFileSync(ignore, "node_modules/\nout/\nkit/audio/lib/\n");

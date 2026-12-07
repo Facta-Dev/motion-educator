@@ -97,6 +97,36 @@ node kit/audio/voice.mjs films/NAME --take AUDIO_URL --words WORDS_URL
 
 Each generation spends the owner's credits. Do not generate again unless the script changed or a listener asked.
 
+**On Vertex AI (Google Cloud)** — Gemini TTS performs the one take, and Speech-to-Text supplies the word times:
+
+```json
+"voice": { "provider": "vertex", "voice_id": "Kore", "model": "gemini-2.5-flash-preview-tts", "language": "es", "language_code": "es-US" }
+```
+
+```sh
+node kit/audio/voice.mjs films/NAME --generate --vertex        # the take, then its word times
+node kit/audio/voice.mjs films/NAME --transcribe               # word times for the take already in voice/take.mp3
+node kit/audio/voice.mjs films/NAME --transcribe --estimate-words
+```
+
+- `voice_id` is a Gemini prebuilt voice name (`Kore`, `Puck`, `Charon`, ...), never an ElevenLabs id;
+  `voice.model` names the TTS model. The checker still wants `voice_id` present, so it lives in the same field.
+- Auth: `LANDINGS_VERTEX_SA=<service-account.json>` or Application Default Credentials. The project comes from
+  the credentials; when they carry none, `LANDINGS_VERTEX_PROJECT`, `GOOGLE_CLOUD_PROJECT` or `gcloud config`;
+  the location from `LANDINGS_VERTEX_LOCATION` (default `global`). A user-login ADC also sends its quota project
+  to Speech-to-Text, which needs one.
+- Speech-to-Text is a separate Google Cloud API (`speech.googleapis.com`): enable it on the same project. Its
+  inline audio limit is 60 seconds, so the take is always re-cut at 24 kHz mono in chunks of at most 50 seconds
+  (at silences) and the word times are shifted back onto the take's clock. That re-cut is also what lets
+  `--transcribe` read an ElevenLabs 44.1 kHz take.
+- When Speech-to-Text is unavailable, `--estimate-words` shares the take's time out by word length. `voice.json`
+  then records `"estimated": true` and `"agreement": null`, and the status says the cuts are approximate: a
+  person has to listen. If the TTS take succeeded but the word times failed, run `--transcribe` — it does not
+  pay for the take twice, and it refuses when the script changed since the take (the sha is kept in
+  `voice/take.json`). A response that stopped before the end is refused, never written as a take.
+- Delivery tags (`[warmly]`, `direction`) are ElevenLabs syntax; on Vertex they are stripped from the spoken
+  text. Gemini TTS has no equivalent tag, so the style lives in the writing.
+
 Either way, the word times come from the speech service (or a transcription of its own audio), so "100% of the
 script aligned" only means the alignment worked. It cannot tell you a word was mispronounced: Indonesian's two
 sounds of *e* are the usual trap. A person has to listen.

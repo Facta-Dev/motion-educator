@@ -10,6 +10,11 @@
 //                                                        or an https URL)
 //   node kit/audio/voice.mjs films/NAME --generate       perform it with the ElevenLabs API (ELEVENLABS_API_KEY), which
 //                                                        returns the take and its word times together
+//   node kit/audio/voice.mjs films/NAME --generate --vertex
+//                                                        perform it once with Gemini TTS on Vertex (ADC or
+//                                                        LANDINGS_VERTEX_SA), then time its words with Speech-to-Text
+//   node kit/audio/voice.mjs films/NAME --transcribe     time the words of the take already in voice/take.mp3
+//                                                        (no new TTS charge); --estimate-words when STT is unavailable
 //   node kit/audio/voice.mjs films/NAME --retime         set every shot's start and end in storyboard.json from the take
 //
 // In storyboard.json each speaking shot has "voice": its part of the script, in order. Read one after another the
@@ -22,8 +27,9 @@
 // times are not the take's.
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { estimateWordTimes, languageCodeFor, performVertex, rateFromMime, transcribeWords } from "./vertex.mjs";
 
 const args = process.argv.slice(2);
 const flag = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
@@ -34,6 +40,8 @@ const sb = JSON.parse(readFileSync(boardFile, "utf8"));
 const dir = join(film, "voice");
 const manifestFile = join(dir, "voice.json");
 let manifest = existsSync(manifestFile) ? JSON.parse(readFileSync(manifestFile, "utf8")) : null;
+const vertex = args.includes("--vertex");
+const estimate = args.includes("--estimate-words");
 
 // How the cut sits on the voice. A shot starts LEAD before its first word; the film's first word comes at FIRST;
 // a pause the performer held longer than PAUSE is shortened to it; the film runs TAIL past the last word when no
@@ -60,11 +68,51 @@ function takeText() {
   }
   return sb.voice?.direction ? `${sb.voice.direction} ${text}` : text;
 }
-// What makes a take stale: other words, another voice or model. Not where the acts fall: that only moves a breath.
-const sha = () => createHash("sha256").update(`${sb.voice?.voice_id ?? ""}\n${sb.voice?.model ?? ""}\n${sb.voice?.direction ?? ""}\n${speaking.map((shot) => shot.voice.replaceAll("*", "").trim()).join(" ")}`).digest("hex").slice(0, 16);
+// The text Vertex speaks: no ElevenLabs delivery tags and no direction line (they are not spoken there).
+function vertexTakeText() {
+  let text = "";
+  let act = null;
+  for (const shot of speaking) {
+    text += text ? (shot.act !== act ? "\n\n" : " ") : "";
+    text += shot.voice.replaceAll("*", "").replace(/\[[^\]]*\]/g, " ").replace(/\s+/g, " ").trim();
+    act = shot.act;
+  }
+  return text.trim();
+}
+const secondsOf = (file) => Number(execFileSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", file]).toString());
+// Gemini TTS returns raw PCM (audio/L16) or WAV; the film wants one mp3 named take.mp3. It is encoded to a
+// neighbour and renamed, so a failed encode leaves the take that was already there untouched.
+function writeTake({ audio, mime }, outFile) {
+  mkdirSync(dir, { recursive: true });
+  const scratch = join(dir, `.incoming-take.${process.pid}`);
+  const next = join(dir, `.incoming-take.${process.pid}.mp3`);
+  writeFileSync(scratch, audio);
+  const wav = !mime || /wav/i.test(mime);
+  const input = wav ? ["-i", scratch] : ["-f", "s16le", "-ar", String(rateFromMime(mime)), "-ac", "1", "-i", scratch];
+  const encoded = spawnSync("ffmpeg", ["-y", "-loglevel", "error", ...input, "-ac", "1", "-ar", "24000", "-c:a", "libmp3lame", "-b:a", "128k", next], { encoding: "utf8" });
+  if (encoded.status !== 0) {
+    rmSync(next, { force: true });
+    // The TTS audio was paid for: keep the raw bytes where a person can encode them by hand.
+    throw new Error(`could not write the take: ${(encoded.stderr || "").slice(0, 300)}; the TTS audio is kept at ${scratch}`);
+  }
+  rmSync(scratch, { force: true });
+  renameSync(next, outFile);
+  return outFile;
+}
+// What makes a take stale: other words, another voice or model, or another provider. Not where the acts fall:
+// that only moves a breath. A Vertex film speaks the stripped text (no tags, no direction), so editing those does
+// not stale its take. The provider prefix is present only for films that name one, so old takes keep their hash.
+const providerKey = () => (sb.voice?.provider ? `${sb.voice.provider}\n${sb.voice.language_code ?? ""}\n` : "");
+function sha() {
+  const body = sb.voice?.provider === "vertex"
+    ? `${providerKey()}${sb.voice?.voice_id ?? ""}\n${sb.voice?.model ?? ""}\n${vertexTakeText()}`
+    : `${sb.voice?.voice_id ?? ""}\n${sb.voice?.model ?? ""}\n${sb.voice?.direction ?? ""}\n${speaking.map((shot) => shot.voice.replaceAll("*", "").trim()).join(" ")}`;
+  return createHash("sha256").update(body).digest("hex").slice(0, 16);
+}
 
 if (args.includes("--script")) {
-  console.log(JSON.stringify({ voice: sb.voice ?? null, characters: takeText().length, take: takeText(), shots: speaking.map((shot) => ({ id: shot.id, text: shot.voice })) }, null, 2));
+  const script = sb.voice?.provider === "vertex" ? vertexTakeText() : takeText();
+  console.log(JSON.stringify({ voice: sb.voice ?? null, characters: script.length, take: script, shots: speaking.map((shot) => ({ id: shot.id, text: shot.voice })) }, null, 2));
   process.exit(0);
 }
 
@@ -151,7 +199,48 @@ if (args.includes("--take")) {
   store(takeFile, readWords(wordsFile), "take and transcription");
 }
 
-if (args.includes("--generate")) {
+// ── Vertex AI: one Gemini TTS take, then its word times ────────────────────
+if (args.includes("--transcribe") || (args.includes("--generate") && vertex)) {
+  if (!speaking.length) throw new Error("this film has no spoken lines: there is nothing to transcribe");
+  const takeFile = join(dir, "take.mp3");
+  if (args.includes("--generate")) {
+    if (sb.voice?.provider !== "vertex") throw new Error('--vertex needs the storyboard to name the provider: "voice": { "provider": "vertex", "voice_id": "Kore", "model": "gemini-2.5-flash-preview-tts", "language": "..." }');
+    const performed = await performVertex({ text: vertexTakeText(), voice: sb.voice });
+    writeTake(performed, takeFile);
+    // What this take was performed from, for the recovery path (--transcribe): the manifest is about to be
+    // invalidated, and a script edited between the TTS and the word times must not be blessed silently.
+    writeFileSync(join(dir, "take.json"), `${JSON.stringify({ sha: sha(), model: performed.model, voice: performed.voiceName, languageCode: performed.languageCode }, null, 2)}\n`);
+    // The old cut describes the old take: until the new word times land, there is no manifest to trust.
+    rmSync(manifestFile, { force: true });
+    manifest = null;
+  } else if (!existsSync(takeFile)) {
+    throw new Error("--transcribe needs a take at voice/take.mp3: run --generate (or --generate --vertex) first");
+  } else if (manifest?.version === 2 && manifest.sha !== sha()) {
+    throw new Error("the script or the voice changed after this take was performed: perform it again (--generate or --generate --vertex) instead of timing the old take");
+  } else if (!manifest && existsSync(join(dir, "take.json"))) {
+    const mark = JSON.parse(readFileSync(join(dir, "take.json"), "utf8"));
+    if (mark.sha && mark.sha !== sha()) throw new Error("the script or the voice changed after this take was performed: perform it again (--generate or --generate --vertex) instead of timing the old take");
+  }
+  let heard;
+  let estimated = estimate;
+  if (estimated) {
+    heard = estimateWordTimes(vertexTakeText(), secondsOf(takeFile));
+  } else {
+    try {
+      heard = await transcribeWords({ take: takeFile, duration: secondsOf(takeFile), languageCode: sb.voice?.language_code || languageCodeFor(sb.voice?.language) });
+    } catch (error) {
+      throw new Error(`the take is saved at voice/take.mp3, but its word times failed: ${error.message}\nEnable Speech-to-Text and run "node kit/audio/voice.mjs ${film} --transcribe" (no new TTS charge), or "… --transcribe --estimate-words" to cut on approximate times.`);
+    }
+  }
+  const fromVertex = sb.voice?.provider === "vertex";
+  const voiceSource = fromVertex ? "Vertex TTS" : "the saved take";
+  writeFileSync(join(dir, "words.json"), `${JSON.stringify({ words: heard })}\n`);
+  store(takeFile, heard, estimated ? `${voiceSource}, word times estimated from the script` : `${voiceSource} and Speech-to-Text`);
+  if (fromVertex) manifest.provider = "vertex";
+  manifest.estimated = estimated;
+  if (estimated) manifest.agreement = null;
+} else if (args.includes("--generate")) {
+  if (sb.voice?.provider === "vertex") throw new Error("this film's voice is on Vertex: run --generate --vertex (or --transcribe)");
   const apiKey = process.env.ELEVENLABS_API_KEY;
   if (!apiKey) throw new Error("--generate needs ELEVENLABS_API_KEY; without a key, perform the text from --script with a speech connector and hand it back with --take and --words");
   if (!sb.voice?.voice_id) throw new Error('the storyboard names no voice: add "voice": { "voice_id": "..." }');
@@ -306,10 +395,16 @@ function retime() {
 // to the shots again before cutting.
 if (manifest?.version === 2 && args.includes("--retime") && speaking.some((shot) => !manifest.lines[shot.id])) {
   if (!existsSync(join(dir, "words.json"))) throw new Error("the shots changed since the take and voice/words.json is missing: hand the take back with --take and --words");
+  const kept = { provider: manifest.provider, estimated: manifest.estimated };
   store(join(dir, manifest.take.file), readWords(join(dir, "words.json")), manifest.source);
+  if (kept.provider) manifest.provider = kept.provider;
+  if (kept.estimated) {
+    manifest.estimated = true;
+    manifest.agreement = null;
+  }
 }
 
-if (manifest?.version === 2 && (args.includes("--take") || args.includes("--generate") || args.includes("--retime"))) {
+if (manifest?.version === 2 && (args.includes("--take") || args.includes("--generate") || args.includes("--transcribe") || args.includes("--retime"))) {
   const plan = retime();
   console.log(`retimed: ${shots.length} shots, ${plan.duration.toFixed(2)} s, the take in ${plan.pieces.length} stretch(es)`);
   for (const junk of [".incoming-take", ".incoming-words"]) rmSync(join(dir, junk), { force: true });
@@ -327,7 +422,7 @@ if (!speaking.length) {
 }
 const text = takeText();
 const words = speaking.reduce((n, shot) => n + tokensOf(shot.voice).length, 0);
-console.log(`script: ${speaking.length} speaking shots, ${words} words, ${text.length} characters${sb.voice?.name ? `, voice ${sb.voice.name}` : ""}${sb.voice?.model ? ` (${sb.voice.model})` : ""}`);
+console.log(`script: ${speaking.length} speaking shots, ${words} words, ${text.length} characters${sb.voice?.name ? `, voice ${sb.voice.name}` : ""}${sb.voice?.model ? ` (${sb.voice.model})` : ""}${sb.voice?.provider ? `, ${sb.voice.provider}` : ""}`);
 if (!manifest || manifest.version !== 2) {
   problem(manifest ? "this film was recorded line by line (the old way): perform the whole script as one take (--script, then --take and --words, or --generate)" : "no take yet: perform the script (--script, then --take and --words, or --generate)");
 } else {
@@ -335,9 +430,20 @@ if (!manifest || manifest.version !== 2) {
   const spoken = manifest.lines[speaking.at(-1).id].to - manifest.lines[speaking[0].id].from;
   // The word times come from the speech service itself (or a transcription of its audio): matching them says the
   // alignment worked, not that every word was pronounced well. Only a person listening can say that.
-  console.log(`take:   ${manifest.take.duration.toFixed(2)} s, ${(words / (spoken / 60)).toFixed(0)} words a minute, ${(manifest.agreement * 100).toFixed(0)}% of the script aligned with the take (not a pronunciation check)`);
-  if (manifest.missed.length) console.log(`        not heard as written (listen to these): ${manifest.missed.slice(0, 16).join(" ")}${manifest.missed.length > 16 ? " ..." : ""}`);
-  if (manifest.agreement < 0.8) problem("less than 80% of the script was heard as written: the take may have gone wrong, or the word times belong to another take");
+  if (manifest.provider) console.log(`source: ${manifest.provider}${manifest.estimated ? " (estimated word times)" : ""}`);
+  if (manifest.estimated) {
+    console.log(`take:   ${manifest.take.duration.toFixed(2)} s, ${(words / (spoken / 60)).toFixed(0)} words a minute; word times estimated from the script, not transcribed (the cuts are approximate — listen before delivering)`);
+  } else {
+    console.log(`take:   ${manifest.take.duration.toFixed(2)} s, ${(words / (spoken / 60)).toFixed(0)} words a minute, ${(manifest.agreement * 100).toFixed(0)}% of the script aligned with the take (not a pronunciation check)`);
+  }
+  const takePath = join(dir, manifest.take.file ?? "take.mp3");
+  if (!existsSync(takePath)) problem("the take file the manifest names is missing: perform the script again");
+  else {
+    const onDisk = secondsOf(takePath);
+    if (Math.abs(onDisk - manifest.take.duration) > 0.1) problem(`the take on disk is ${onDisk.toFixed(2)} s, but the manifest describes ${manifest.take.duration.toFixed(2)} s: run --transcribe (or perform it again)`);
+  }
+  if (manifest.missed?.length) console.log(`        not heard as written (listen to these): ${manifest.missed.slice(0, 16).join(" ")}${manifest.missed.length > 16 ? " ..." : ""}`);
+  if (manifest.agreement != null && manifest.agreement < 0.8) problem("less than 80% of the script was heard as written: the take may have gone wrong, or the word times belong to another take");
   if (!manifest.pieces) problem("the take has not been cut: run --retime");
   else {
     const plan = timeline();
