@@ -9,7 +9,7 @@
 //
 // Reads out/picture.mp4 when it has been rendered, else the stills in out/stills/ (render.mjs --stills 1,4,7), which is
 // how a look is checked before the full render. The numbers say where the film drifts; the sheet says how.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { decode, decodeVideo, deltaE, hexToLab, listFrames, probeVideo } from "./analysis.mjs";
@@ -122,7 +122,8 @@ export async function lookmatch(filmDir, { template: key, frames: count = 8, she
   return { key, lines, drifts, results };
 }
 
-if (fileURLToPath(import.meta.url) === resolve(process.argv[1] ?? "")) {
+// realpath both sides: macOS hands out /var/folders/... temp paths whose real home is /private/var/...
+if (process.argv[1] && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])) {
   const args = process.argv.slice(2);
   const flag = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
   const dir = args.find((a, i) => !a.startsWith("--") && !(i > 0 && ["--template", "--frames"].includes(args[i - 1])));

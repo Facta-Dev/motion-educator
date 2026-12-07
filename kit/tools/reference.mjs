@@ -17,7 +17,7 @@
 // captured. Only study what you may use as a reference; a template takes the look, never the footage.
 import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { IMAGES, blur, decode, decodeVideo, deltaE, hexToLab, isVideo, lab, listFrames, looks, median, mismatch, palette, probeVideo, writeFrames } from "./analysis.mjs";
@@ -389,5 +389,6 @@ async function main() {
   throw new Error(`no command "${command}"\n${HELP}`);
 }
 
-if (fileURLToPath(import.meta.url) === resolve(process.argv[1] ?? "")) await main();
+// realpath both sides: macOS hands out /var/folders/... temp paths whose real home is /private/var/...
+if (process.argv[1] && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])) await main();
 export { compare, extract, filmstrip, compareSheet, lookOf, shoot, uri };
