@@ -372,7 +372,13 @@ function writeSubtitles(plan) {
     const pad = (n, size = 2) => String(n).padStart(size, "0");
     return `${pad(Math.floor(ms / 3600000))}:${pad(Math.floor(ms / 60000) % 60)}:${pad(Math.floor(ms / 1000) % 60)},${pad(ms % 1000, 3)}`;
   };
-  const cues = speaking.map((shot, i) => `${i + 1}\n${stamp(plan.said[shot.id].from)} --> ${stamp(plan.said[shot.id].to + 0.15)}\n${plain(shot.voice)}\n`);
+  const cues = speaking.map((shot, i) => {
+    const from = plan.said[shot.id].from;
+    const next = speaking[i + 1];
+    // A cue ends just before the next one starts, so no two cues overlap.
+    const to = next ? Math.max(from + 0.05, plan.said[next.id].from - 0.01) : plan.said[shot.id].to + 0.15;
+    return `${i + 1}\n${stamp(from)} --> ${stamp(to)}\n${plain(shot.voice)}\n`;
+  });
   writeFileSync(join(dir, "subtitles.srt"), cues.join("\n"));
 }
 

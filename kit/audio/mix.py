@@ -277,7 +277,7 @@ mix *= gain(target - before[0])
 # afterwards, because the encoder itself can add a decibel or two on the hardest hits.
 wav = out.with_suffix(".mix.wav")
 subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", "-", "-c:a", "pcm_f32le", str(wav)], input=mix.astype(np.float32).tobytes(), check=True)
-cmd = ["ffmpeg", "-v", "error", "-y", "-i", str(picture), "-i", str(wav), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-af", "aresample=192000,alimiter=limit=0.84:attack=4:release=80:level=false,aresample=48000", "-c:a", "aac", "-b:a", "320k", "-t", f"{N / SR:.6f}", "-movflags", "+faststart", str(out)]
+cmd = ["ffmpeg", "-v", "error", "-y", "-i", str(picture), "-i", str(wav), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-af", "aresample=192000,alimiter=limit=0.81:attack=4:release=80:level=false,aresample=48000", "-c:a", "aac", "-b:a", "320k", "-t", f"{N / SR:.6f}", "-movflags", "+faststart", str(out)]
 subprocess.run(cmd, check=True)
 after = loudness(load(out))
 # The limiter takes a little off the loudest stretches: when that leaves the file more than 0.15 LU off the
