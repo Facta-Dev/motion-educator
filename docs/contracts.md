@@ -15,7 +15,7 @@ stored.
 | `take` | what a generated take was performed from | JSON object | `sha`, `model`, `voice` |
 | `template` | a visual template (`templates/<key>/template.json`) | JSON object | `key`, `name`, `version` |
 
-The current bodies are in `BUILTIN_SCHEMAS` in `kit/tools/registry.py`; the
+The current bodies are in `BUILTIN_SCHEMAS` in `kit/data/seed.py`; the
 database is seeded on first connect and `schema put` adds a version. The
 validator supports the subset the kit uses:
 
