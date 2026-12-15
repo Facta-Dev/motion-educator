@@ -20,10 +20,10 @@
 // finished segment records what it was made from.
 // Needs `npm install` in the workspace, Playwright with Chromium, and FFmpeg on PATH.
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
 import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { getDoc, getDocMeta } from "./store.mjs";
+import { skipsFilmFile, sourceFingerprint } from "./cache.mjs";
 import { createRequire } from "node:module";
 import { availableParallelism } from "node:os";
 import { dirname, extname, join, normalize, relative, resolve } from "node:path";
@@ -219,25 +219,23 @@ if (args.includes("--serve")) {
     const file = (i) => join(segDir, `seg-${String(i).padStart(3, "0")}-${fps}.mp4`);
     // --only 12-16 or several ranges at once: --only 12-16,30-34
     const only = flag("--only")?.split(",").map((range) => range.split("-").map(Number));
-    // What the picture is made from, as one fingerprint.
-    const fingerprint = createHash("sha256");
+    // What the picture is made from, as one fingerprint (kit/tools/cache.mjs).
+    const files = [];
     const walk = (dir, skip) => {
       for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
         const path = join(dir, entry.name);
         if (skip(entry.name, path)) continue;
         if (entry.isDirectory()) walk(path, skip);
-        else if (entry.isFile()) fingerprint.update(entry.name).update(readFileSync(path));
+        else if (entry.isFile()) files.push([entry.name, readFileSync(path)]);
       }
     };
-    walk(film, (name) => ["out", "storyboard", "node_modules"].includes(name) || /^cues\.|^storyboard\.json$|^storyboard\.html$|\.mp3$|\.wav$|\.py$|^\./.test(name));
+    walk(film, (name) => skipsFilmFile(name));
     walk(join(workspace, "kit", "engine"), () => false);
     walk(join(workspace, "kit", "css"), () => false);
     if (plan.template) walk(join(workspace, "templates", plan.template), () => false);
     const doc = getDocMeta(film, "storyboard");
-    if (doc) fingerprint.update(`storyboard:${doc.version}:${doc.sha}`);
-    else if (existsSync(join(film, "storyboard.json"))) fingerprint.update(readFileSync(join(film, "storyboard.json")));
-    fingerprint.update(`${W}x${H}@${fps}/${SEGMENT}${args.includes("--raw") ? "raw" : ""}`);
-    const source = fingerprint.digest("hex");
+    if (!doc && existsSync(join(film, "storyboard.json"))) files.push(["storyboard.json", readFileSync(join(film, "storyboard.json"))]);
+    const source = sourceFingerprint({ files, storyboard: doc, format: `${W}x${H}`, fps, segment: SEGMENT, raw: args.includes("--raw") });
     const stamp = join(segDir, `source-${fps}.sha`);
     const unchanged = existsSync(stamp) && readFileSync(stamp, "utf8") === source;
     const wanted = [];
