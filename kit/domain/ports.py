@@ -126,6 +126,42 @@ class RunRepository(Protocol):
                          created_at) -> None: ...
 
 
+class KnowledgeRepository(Protocol):
+    def upsert_knowledge_source(self, project_id, path, kind, sha256, size,
+                                metadata_json, indexed_at) -> int: ...
+
+    def delete_knowledge_source(self, source_id) -> None: ...
+
+    def knowledge_sources(self, project_id=None) -> Sequence[Any]: ...
+
+    def replace_knowledge_chunks(self, source_id, chunks) -> Sequence[int]: ...
+
+    def search_knowledge_text(self, match, limit, project_id=None) -> Sequence[Any]: ...
+
+    def knowledge_vectors(self, model, project_id=None) -> Sequence[Any]: ...
+
+    def knowledge_chunks_without_embeddings(self, model) -> Sequence[Any]: ...
+
+    def store_knowledge_embeddings(self, rows) -> None: ...
+
+    def knowledge_stats(self) -> Any: ...
+
+    def rebuild_knowledge_fts(self) -> None: ...
+
+
+class EmbeddingProvider(Protocol):
+    """A model that turns text into L2-normalized float32-ready vectors."""
+
+    model: str
+    dims: int
+
+    def embed(self, texts: Sequence[str]) -> Sequence[Any]: ...
+
+
+class EmbeddingError(RuntimeError):
+    """The provider could not embed: Ollama is down, or the model is missing."""
+
+
 class UnitOfWork(Protocol):
     def transaction(self, immediate: bool = False) -> AbstractContextManager[None]: ...
 
@@ -137,5 +173,5 @@ class UnitOfWork(Protocol):
 class RegistryStore(ProjectRepository, FilmRepository, DocumentRepository,
                     SchemaRepository, PlanRepository, ProjectDocumentRepository,
                     ReviewRepository, DeliveryRepository, RunRepository,
-                    UnitOfWork, Protocol):
+                    KnowledgeRepository, UnitOfWork, Protocol):
     """The whole store as the application services see it."""

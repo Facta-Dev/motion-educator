@@ -273,7 +273,7 @@ class CompressionTest(unittest.TestCase):
 
         conn = registry.connect(str(db))
         try:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 6)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 7)
             row = conn.execute("SELECT body, encoding, sha256 FROM documents").fetchone()
             self.assertEqual(row["encoding"], "zlib")
             self.assertEqual(registry.decompress_body(row["body"]), raw)
@@ -287,7 +287,7 @@ class CompressionTest(unittest.TestCase):
             conn.close()
             conn = registry.connect(str(db))
             row = conn.execute("SELECT body, encoding, sha256 FROM documents").fetchone()
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 6)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 7)
             self.assertEqual(bytes(row["body"]), first)
             self.assertEqual(row["sha256"], sha)
             # The explicit sweep is idempotent, and picks up a stray plaintext row.

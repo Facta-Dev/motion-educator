@@ -23,9 +23,12 @@ The registry is split so SQL has exactly one home:
 ```
 kit/tools/registry.py    CLI: argparse, output strings, composition root
 kit/domain/services.py   application rules, behind the Protocols
-kit/domain/ports.py      ProjectRepository, FilmRepository, ..., UnitOfWork
+kit/domain/knowledge.py  knowledge base: chunking, index plan, hybrid search
+kit/domain/ports.py      ProjectRepository, FilmRepository, ..., KnowledgeRepository,
+                         EmbeddingProvider, UnitOfWork
 kit/data/sqlite.py       SqliteStore: every query; connect/tx/default_db
-kit/data/schema.sql      all DDL and the current_* views (user_version = 6)
+kit/data/ollama.py       OllamaEmbeddings: local /api/embed adapter
+kit/data/schema.sql      all DDL and the current_* views (user_version = 7)
 kit/data/seed.py         built-in schemas and the season-3 plan
 ```
 
@@ -46,7 +49,9 @@ migration. The sha256 is computed over the **plaintext** body, so versions,
 
 `connect()` migrates a version-5 database on open: it adds `encoding`,
 compresses every plaintext row in one transaction, and keeps the plaintext
-sha. The same sweep is explicit and idempotent; `--vacuum` reclaims the pages
+sha. Schema version 7 adds the knowledge tables; `CREATE TABLE IF NOT EXISTS`
+migrates older databases on open without touching existing rows. The same
+compression sweep is explicit and idempotent; `--vacuum` reclaims the pages
 afterwards (VACUUM cannot run inside a transaction):
 
 ```sh
@@ -170,6 +175,9 @@ python3 kit/tools/registry.py project add otro-proyecto --root ~/work/otro
 | `import-deliveries SLUG --root SERIES_ROOT` | Match each film to `SERIES_ROOT/<lang>/NN-slug` and record the delivery. |
 | `backup [--to PATH]` | Write a consistent copy with `VACUUM INTO` (default: `registry.db.bak-TIMESTAMP` next to the database); refuses to overwrite. |
 | `compress [--vacuum]` | Compress any plaintext document rows in one transaction (idempotent); `--vacuum` then reclaims the freed pages. |
+| `kb index --root PATH [--project --kind --model --no-embed --force]` | Incrementally index markdown (SHA-256); chunk, FTS5, optional `bge-m3` embeddings. |
+| `kb search QUERY [--mode text\|vector\|hybrid --limit --model]` | BM25, vector or RRF-fused results with path, heading, score and snippet. |
+| `kb stats` | Source, chunk and embedding counts, plus vectors per model/dimension. |
 | `self-test` | Build a temporary database and exercise sync/review/deliver. |
 
 ## Pipeline hook
@@ -201,6 +209,11 @@ outside any project prints a warning and the build still succeeds.
   and evidence artifacts. Same append-only/versioned shape and compression as
   film documents. `schemas`/`current_schemas` hold the JSON schemas (plaintext
   — they are small).
+- `knowledge_sources`, `knowledge_chunks`, `knowledge_fts`,
+  `knowledge_embeddings` — the local knowledge base (schema version 7). Sources
+  are hashed for incremental indexing; chunks feed an FTS5 external-content
+  table; embeddings are float32 L2-normalized BLOBs keyed by chunk and model.
+  Text stays plain; only document bodies use zlib.
 
 ## Project documents
 
@@ -235,6 +248,32 @@ with seconds and word budgets per track.
 
 Status only moves forward: a later `film sync` does not downgrade a
 `delivered` or `shipped` film.
+
+## Knowledge base
+
+`kb` indexes markdown into SQLite: FTS5 for text, optional `bge-m3` vectors
+for semantics. See [vector-search.md](vector-search.md) for the design.
+`kb index` is incremental by SHA-256, replaces changed sources in one
+transaction, removes sources that disappear, and rebuilds FTS once per batch.
+`--no-embed` keeps it text-only; a later plain `kb index` backfills the
+vectors.
+
+```sh
+python3 kit/tools/registry.py kb index --project el-contrato --root ~/motion-films/series-work --no-embed
+python3 kit/tools/registry.py kb index --project el-contrato --root ~/motion-films/series-work --model bge-m3
+python3 kit/tools/registry.py kb search "limiter ceiling" --mode hybrid --limit 5
+python3 kit/tools/registry.py kb search "register" --mode text
+python3 kit/tools/registry.py kb stats
+```
+
+The project resolves like `plan`: `--project SLUG`, or the only project in
+the database. Embeddings talk to Ollama at `OLLAMA_HOST` (default
+`http://127.0.0.1:11434`); a missing model fails with `ollama pull <model>`,
+and hybrid search falls back to the text list if Ollama is down. The chunker
+handles frontmatter, H1–H3 sections, ~400-word chunks with 60 words of
+overlap, and keeps code fences intact. No SQL lives outside `kit/data`: the
+service in `kit/domain/knowledge.py` depends on `KnowledgeRepository` and
+`EmbeddingProvider`, and tests inject a deterministic fake provider.
 
 ## Example queries
 

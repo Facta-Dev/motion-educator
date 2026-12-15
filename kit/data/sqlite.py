@@ -14,7 +14,7 @@ from pathlib import Path
 from .seed import seed_schemas
 
 DEFAULT_DB = os.environ.get("MOTION_REGISTRY_DB", os.path.expanduser("~/.motion-educator/registry.db"))
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 SCHEMA = (Path(__file__).with_name("schema.sql")).read_text()
 
 
@@ -453,3 +453,114 @@ class SqliteStore:
                VALUES (?,?,?,?,?,?,?,'zlib')""",
             (project_id, kind, version, compress_body(body), sha256, note, created_at),
         )
+
+    # -- knowledge base ---------------------------------------------------
+
+    def upsert_knowledge_source(self, project_id, path, kind, sha256, size,
+                                metadata_json, indexed_at):
+        row = self.conn.execute(
+            """INSERT INTO knowledge_sources
+                 (project_id, path, kind, sha256, size, metadata_json, indexed_at)
+               VALUES (?,?,?,?,?,?,?)
+               ON CONFLICT(project_id, path) DO UPDATE SET
+                 kind=excluded.kind, sha256=excluded.sha256, size=excluded.size,
+                 metadata_json=excluded.metadata_json, indexed_at=excluded.indexed_at
+               RETURNING id""",
+            (project_id, path, kind, sha256, size, metadata_json, indexed_at),
+        ).fetchone()
+        return row["id"]
+
+    def delete_knowledge_source(self, source_id):
+        # Chunks, their FTS rows and embeddings follow the foreign key cascade.
+        self.conn.execute("DELETE FROM knowledge_sources WHERE id=?", (source_id,))
+
+    def knowledge_sources(self, project_id=None):
+        if project_id is None:
+            return self.conn.execute(
+                "SELECT * FROM knowledge_sources ORDER BY path").fetchall()
+        return self.conn.execute(
+            "SELECT * FROM knowledge_sources WHERE project_id=? ORDER BY path",
+            (project_id,)).fetchall()
+
+    def replace_knowledge_chunks(self, source_id, chunks):
+        self.conn.execute("DELETE FROM knowledge_chunks WHERE source_id=?", (source_id,))
+        ids = []
+        for chunk in chunks:
+            cursor = self.conn.execute(
+                """INSERT INTO knowledge_chunks
+                     (source_id, ordinal, heading, content, tokens, created_at)
+                   VALUES (?,?,?,?,?,?)""",
+                (source_id, chunk["ordinal"], chunk.get("heading"), chunk["content"],
+                 chunk.get("tokens"), chunk.get("created_at")),
+            )
+            ids.append(cursor.lastrowid)
+        return ids
+
+    def search_knowledge_text(self, match, limit, project_id=None):
+        where, params = "", [match]
+        if project_id is not None:
+            where, params = " AND s.project_id=?", [match, project_id]
+        rows = self.conn.execute(
+            f"""SELECT c.id AS id, c.heading, c.content, s.path,
+                       snippet(knowledge_fts, 0, '<<', '>>', '…', 24) AS snippet,
+                       bm25(knowledge_fts) AS rank
+                FROM knowledge_fts
+                JOIN knowledge_chunks c ON c.id = knowledge_fts.rowid
+                JOIN knowledge_sources s ON s.id = c.source_id
+                WHERE knowledge_fts MATCH ?{where}
+                ORDER BY rank LIMIT ?""",
+            params + [limit],
+        ).fetchall()
+        results = []
+        for row in rows:
+            item = dict(row)
+            item["score"] = -float(item.pop("rank") or 0.0)
+            results.append(item)
+        return results
+
+    def knowledge_vectors(self, model, project_id=None):
+        where, params = "", [model]
+        if project_id is not None:
+            where, params = " AND s.project_id=?", [model, project_id]
+        return self.conn.execute(
+            f"""SELECT e.chunk_id AS id, e.dimensions, e.vector,
+                       c.heading, c.content, s.path
+                FROM knowledge_embeddings e
+                JOIN knowledge_chunks c ON c.id = e.chunk_id
+                JOIN knowledge_sources s ON s.id = c.source_id
+                WHERE e.model=?{where}""",
+            params,
+        ).fetchall()
+
+    def knowledge_chunks_without_embeddings(self, model):
+        return self.conn.execute(
+            """SELECT c.id, c.content FROM knowledge_chunks c
+               LEFT JOIN knowledge_embeddings e ON e.chunk_id = c.id AND e.model = ?
+               WHERE e.chunk_id IS NULL ORDER BY c.id""",
+            (model,),
+        ).fetchall()
+
+    def store_knowledge_embeddings(self, rows):
+        for chunk_id, model, dimensions, vector in rows:
+            self.conn.execute(
+                """INSERT OR REPLACE INTO knowledge_embeddings
+                     (chunk_id, model, dimensions, vector)
+                   VALUES (?,?,?,?)""",
+                (chunk_id, model, dimensions, vector),
+            )
+
+    def knowledge_stats(self):
+        counts = {
+            table: self.conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+            for table in ("knowledge_sources", "knowledge_chunks", "knowledge_embeddings")
+        }
+        models = [dict(row) for row in self.conn.execute(
+            """SELECT model, dimensions, count(*) AS vectors
+               FROM knowledge_embeddings GROUP BY model, dimensions ORDER BY model""")]
+        return {"sources": counts["knowledge_sources"],
+                "chunks": counts["knowledge_chunks"],
+                "embeddings": counts["knowledge_embeddings"],
+                "models": models}
+
+    def rebuild_knowledge_fts(self):
+        self.conn.execute("INSERT INTO knowledge_fts(knowledge_fts) VALUES('rebuild')")

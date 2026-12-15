@@ -54,7 +54,8 @@ def resolve_film(store, film_path, project=None):
     return film_path, prow, row
 
 
-def _plan_project(store, project):
+def project_row(store, project):
+    """Resolve --project, or the only project in the database."""
     slug = project
     if not slug:
         rows = store.project_slugs()
@@ -65,6 +66,9 @@ def _plan_project(store, project):
     if not row:
         raise SystemExit(f"registry: unknown project '{slug}'")
     return row
+
+
+_plan_project = project_row
 
 
 def _film_status_for_plan(store, code):

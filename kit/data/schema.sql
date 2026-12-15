@@ -131,4 +131,47 @@ CREATE VIEW IF NOT EXISTS current_project_documents AS
   JOIN (SELECT project_id, kind, max(version) AS version
         FROM project_documents GROUP BY project_id, kind) m
     ON m.project_id = d.project_id AND m.kind = d.kind AND m.version = d.version;
-PRAGMA user_version = 6;
+CREATE TABLE IF NOT EXISTS knowledge_sources (
+  id INTEGER PRIMARY KEY,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  path TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  size INTEGER,
+  metadata_json TEXT,
+  indexed_at TEXT NOT NULL,
+  UNIQUE (project_id, path)
+);
+CREATE TABLE IF NOT EXISTS knowledge_chunks (
+  id INTEGER PRIMARY KEY,
+  source_id INTEGER NOT NULL REFERENCES knowledge_sources(id) ON DELETE CASCADE,
+  ordinal INTEGER NOT NULL,
+  heading TEXT,
+  content TEXT NOT NULL,
+  tokens INTEGER,
+  created_at TEXT NOT NULL
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts USING fts5(
+  content, tokenize='unicode61 remove_diacritics 1',
+  content='knowledge_chunks', content_rowid='id'
+);
+CREATE TRIGGER IF NOT EXISTS knowledge_fts_ai AFTER INSERT ON knowledge_chunks BEGIN
+  INSERT INTO knowledge_fts(rowid, content) VALUES (new.id, new.content);
+END;
+CREATE TRIGGER IF NOT EXISTS knowledge_fts_ad AFTER DELETE ON knowledge_chunks BEGIN
+  INSERT INTO knowledge_fts(knowledge_fts, rowid, content) VALUES('delete', old.id, old.content);
+END;
+CREATE TRIGGER IF NOT EXISTS knowledge_fts_au AFTER UPDATE ON knowledge_chunks BEGIN
+  INSERT INTO knowledge_fts(knowledge_fts, rowid, content) VALUES('delete', old.id, old.content);
+  INSERT INTO knowledge_fts(rowid, content) VALUES (new.id, new.content);
+END;
+CREATE TABLE IF NOT EXISTS knowledge_embeddings (
+  chunk_id INTEGER PRIMARY KEY REFERENCES knowledge_chunks(id) ON DELETE CASCADE,
+  model TEXT NOT NULL,
+  dimensions INTEGER NOT NULL,
+  vector BLOB NOT NULL                -- float32, L2-normalized
+);
+CREATE INDEX IF NOT EXISTS knowledge_sources_project ON knowledge_sources(project_id, kind);
+CREATE INDEX IF NOT EXISTS knowledge_chunks_source ON knowledge_chunks(source_id, ordinal);
+CREATE INDEX IF NOT EXISTS knowledge_embeddings_model ON knowledge_embeddings(model);
+PRAGMA user_version = 7;

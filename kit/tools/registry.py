@@ -13,6 +13,8 @@ re-read from a pile of pair JSON files.
     python3 kit/tools/registry.py deliver ~/motion-films/films/series-e19-en --destination "~/Dropbox/…/series/en/19-the-register"
     python3 kit/tools/registry.py status --project el-contrato
     python3 kit/tools/registry.py import-series el-contrato --root ~/motion-films
+    python3 kit/tools/registry.py kb index --project el-contrato --root ~/motion-films
+    python3 kit/tools/registry.py kb search "limiter ceiling" --mode hybrid
 
 The database lives at $MOTION_REGISTRY_DB or ~/.motion-educator/registry.db.
 `--db PATH` overrides it. Only the Python standard library is used.
@@ -38,12 +40,14 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from kit.data import now  # noqa: E402
 from kit.data import seed as _seed  # noqa: E402
+from kit.data.ollama import OllamaEmbeddings  # noqa: E402
 from kit.data.seed import (BUILTIN_SCHEMAS, FEATURE_BEATS, PRODUCT_BEATS,  # noqa: E402,F401
                            SEASON3_PLAN, SHOT_TYPES)
 from kit.data.sqlite import (DEFAULT_DB, SCHEMA, SCHEMA_VERSION, SqliteStore,  # noqa: E402,F401
                              backup_db, compress_body, connect, decompress_body,
                              default_db, tx)
-from kit.domain import services  # noqa: E402
+from kit.domain import knowledge, services  # noqa: E402
+from kit.domain.ports import EmbeddingError  # noqa: E402
 from kit.domain.metrics import number, read_film as _read_film, sha16  # noqa: E402,F401
 from kit.domain.services import DOCS, STATUS_RANK  # noqa: E402,F401
 from kit.domain.validation import validate  # noqa: E402,F401
@@ -350,6 +354,46 @@ def cmd_pdoc(conn, args):
     print(f"imported {imported} project document(s) ({changed} new version(s))")
 
 
+def cmd_kb(conn, args):
+    store = _as_store(conn)
+    if args.kb_cmd == "index":
+        project = services.project_row(store, args.project)
+        embed = None if args.no_embed else OllamaEmbeddings(args.model)
+        result = knowledge.index(
+            store, project["id"], args.root, kind=args.kind, model=args.model,
+            embed=embed, force=args.force)
+        if result["embedding_error"]:
+            print(f"  embedding skipped: {result['embedding_error']}")
+        print(f"indexed {result['sources']} source(s), {result['chunks']} chunk(s), "
+              f"{result['embeddings']} embedding(s); skipped {result['skipped']} unchanged, "
+              f"removed {result['removed']} stale")
+        return
+    if args.kb_cmd == "search":
+        embed = OllamaEmbeddings(args.model) if args.mode in ("vector", "hybrid") else None
+        try:
+            rows = knowledge.search(store, args.query, mode=args.mode, limit=args.limit,
+                                    model=args.model, embed=embed)
+        except EmbeddingError as exc:
+            print(f"vector search skipped: {exc}", file=sys.stderr)
+            rows = (knowledge.search(store, args.query, mode="text", limit=args.limit)
+                    if args.mode == "hybrid" else [])
+        for index, row in enumerate(rows, 1):
+            print(f"\n{index}. {row.get('heading') or '(no heading)'}")
+            print(f"   {row['path']}")
+            print(f"   score {row.get('score', 0):.4f}")
+            print(f"   {(row.get('snippet') or '')[:300]}")
+        if not rows:
+            print("no results")
+        return
+    data = knowledge.stats(store)
+    print(f"database {store.database_path()}")
+    print(f"sources {data['sources']}, chunks {data['chunks']}, "
+          f"embeddings {data['embeddings']}")
+    for model in data["models"]:
+        print(f"  model {model['model']} dims {model['dimensions']}: "
+              f"{model['vectors']} vectors")
+
+
 def self_test():
     import tempfile
     with tempfile.TemporaryDirectory() as tmp:
@@ -598,6 +642,22 @@ def build_parser():
     di.add_argument("--root", required=True)
     di.add_argument("--project")
 
+    kb = sub.add_parser("kb")
+    ksub = kb.add_subparsers(dest="kb_cmd", required=True)
+    ki = ksub.add_parser("index")
+    ki.add_argument("--root", action="append", required=True)
+    ki.add_argument("--project")
+    ki.add_argument("--kind", default="doc")
+    ki.add_argument("--model", default="bge-m3")
+    ki.add_argument("--no-embed", dest="no_embed", action="store_true")
+    ki.add_argument("--force", action="store_true")
+    ks = ksub.add_parser("search")
+    ks.add_argument("query")
+    ks.add_argument("--mode", choices=["text", "vector", "hybrid"], default="hybrid")
+    ks.add_argument("--limit", type=int, default=8)
+    ks.add_argument("--model", default="bge-m3")
+    ksub.add_parser("stats")
+
     sub.add_parser("self-test")
     return p
 
@@ -627,9 +687,10 @@ def main():
         "pdoc": cmd_pdoc,
         "backup": cmd_backup,
         "compress": cmd_compress,
+        "kb": cmd_kb,
     }[args.cmd]
-    if args.cmd in ("backup", "compress"):
-        # VACUUM INTO / VACUUM cannot run inside a transaction.
+    if args.cmd in ("backup", "compress", "kb"):
+        # VACUUM cannot run inside a transaction; kb index checkpoints per source.
         handler(conn, args)
     else:
         with SqliteStore(conn).transaction():
