@@ -14,6 +14,7 @@ import { pathToFileURL } from "node:url";
 import { sketch } from "./sketch.mjs";
 import { getDoc } from "./store.mjs";
 import { checkStoryboard } from "./storyboard-gate.mjs";
+import { findTemplate } from "./template.mjs";
 
 const args = process.argv.slice(2);
 const film = resolve(args.find((arg) => !arg.startsWith("--")) ?? ".");
@@ -23,15 +24,7 @@ if (!sb) throw new Error(`no storyboard document in ${film} (registry or storybo
 // ── The standard ───────────────────────────────────────────────────────────
 // The rules live in storyboard-gate.mjs so they can be tested without a film.
 const take = getDoc(film, "voice");
-function findTemplate(key) {
-  let dir = film;
-  for (let i = 0; i < 5; i++, dir = dirname(dir)) {
-    const file = join(dir, "templates", key, "template.json");
-    if (existsSync(file)) return JSON.parse(readFileSync(file, "utf8"));
-  }
-  return null;
-}
-const template = sb.template ? findTemplate(sb.template) : null;
+const template = sb.template ? (findTemplate(film, sb.template)?.body ?? null) : null;
 const { errors, warns, shots, facts, acts, frameCount, narrated, cutToTake, W, H, portrait } = checkStoryboard(sb, { take, template });
 
 // ── The board ──────────────────────────────────────────────────────────────

@@ -56,9 +56,10 @@ Remaining:
 - [x] **Fail at the gate, not at render.** `doc put` validates against the
   current schema before writing, naming the kind and the JSON path;
   `doc validate` re-checks what is stored. The 190 series documents pass.
-- [ ] **Template validation at render time.** The `template` schema is in the
-  database; wire it into `render.mjs`/`check.mjs` for `templates/<key>/
-  template.json`, which is still a kit asset.
+- [x] **Template validation at render time.** `schema validate template` checks
+  the asset against the schema in SQLite; `render.mjs` refuses to render and
+  `check.mjs` sets a failing exit code when `templates/<key>/template.json`
+  does not match.
 - [x] **Document the contracts.** `docs/registry.md` covers the document
   kinds, the schema table and the commands.
 - [ ] **Single source for the numbers gate.** If a film declares `facts`,

@@ -9,6 +9,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { getDoc } from "./store.mjs";
+import { readTemplate } from "./template.mjs";
 
 const film = resolve(process.argv[2] ?? ".");
 const picture = join(film, "out", "picture.mp4");
@@ -23,6 +24,12 @@ console.log(errors ? `decode errors:\n${errors}` : "decodes cleanly");
 // The picture must be as long as the plan: a timeline that runs on past its last shot shows as a frozen tail.
 const plan = getDoc(film, "storyboard");
 if (plan?.duration && Math.abs(duration - plan.duration) > 1.5 / fps + 0.01) console.log(`  <- the picture is ${duration.toFixed(3)} s but the storyboard is ${plan.duration.toFixed(3)} s: something in film.js runs past the last shot, or the storyboard changed after the render`);
+// The template asset is validated against the schema in SQLite, like a document.
+const template = readTemplate(film, plan?.template);
+if (template && !template.ok) {
+  console.error(`templates/${plan.template}/template.json does not match the template schema:\n  ${template.errors.join("\n  ")}`);
+  process.exitCode = 1;
+}
 
 // A film made to loop: its last frame must lead into its first without a jump. Compare the two (SSIM, 1 = the same
 // picture). A loop whose last frame is the first frame's state a moment earlier scores about 0.9 or more.

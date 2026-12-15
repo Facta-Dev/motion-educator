@@ -810,6 +810,22 @@ def cmd_schema(conn, args):
             raise SystemExit(f"registry: no schema for '{args.kind}'")
         sys.stdout.write(row["body"])
         return
+    if args.schema_cmd == "validate":
+        row = conn.execute("SELECT body FROM current_schemas WHERE kind=?", (args.kind,)).fetchone()
+        if not row:
+            raise SystemExit(f"registry: no schema for '{args.kind}'")
+        raw = Path(args.file).expanduser().read_text() if args.file else sys.stdin.read()
+        try:
+            body = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"registry: {args.kind} is not valid JSON: {exc}")
+        errors = validate(body, json.loads(row["body"]), args.kind)
+        if errors:
+            for error in errors:
+                print(error, file=sys.stderr)
+            raise SystemExit(f"registry: {args.kind} does not match its schema")
+        print(f"{args.kind} ok")
+        return
     raw = Path(args.file).expanduser().read_text() if args.file else sys.stdin.read()
     try:
         body = json.loads(raw)
@@ -1038,6 +1054,9 @@ def build_parser():
     sp = ssub.add_parser("put")
     sp.add_argument("kind")
     sp.add_argument("--file")
+    sv = ssub.add_parser("validate")
+    sv.add_argument("kind")
+    sv.add_argument("--file", help="the document to validate (default: standard input)")
 
     sub.add_parser("self-test")
     return p

@@ -75,6 +75,14 @@ export function putDoc(film, kind, body, { expect, note } = {}) {
   return { version, file: false };
 }
 
+// Validate a document body against the current schema in SQLite. The schema
+// body lives in the database; no schema file is read here.
+export function validateDoc(film, kind, body) {
+  const result = call(["schema", "validate", kind], `${JSON.stringify(body)}\n`, film);
+  if (result.status === 0) return { ok: true, errors: [] };
+  return { ok: false, errors: (result.stderr || result.stdout || "validation failed").trim().split("\n").filter(Boolean) };
+}
+
 export function syncFilm(film, project) {
   const args = ["film", "sync", film];
   if (project) args.push("--project", project);

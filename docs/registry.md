@@ -38,12 +38,16 @@ The contracts themselves live in SQLite too: `schemas` holds one versioned
 body per kind (`storyboard`, `cues`, `voice`, `words`, `take`, `template`) and
 `current_schemas` points at the newest. `doc put` validates against the
 current schema before writing; `doc validate` re-checks the documents already
-stored; `schema put` adds a version, `schema get` prints it and `schema list`
-shows the set. No schema file is read at runtime.
+stored; `schema put` adds a version, `schema get` prints it, `schema list` shows
+the set and `schema validate KIND [--file PATH]` checks any JSON body against
+the current schema (stdin by default). `render.mjs` and `check.mjs` use that
+command for `templates/<key>/template.json`, the one kit asset with a schema.
+No schema file is read at runtime.
 
 ```sh
 python3 kit/tools/registry.py schema list
 python3 kit/tools/registry.py schema get storyboard
+python3 kit/tools/registry.py schema validate template --file templates/glass/template.json
 python3 kit/tools/registry.py doc validate FILM
 ```
 

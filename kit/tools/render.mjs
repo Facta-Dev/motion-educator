@@ -24,6 +24,7 @@ import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, ren
 import { createServer } from "node:http";
 import { getDoc, getDocMeta } from "./store.mjs";
 import { skipsFilmFile, sourceFingerprint } from "./cache.mjs";
+import { readTemplate } from "./template.mjs";
 import { createRequire } from "node:module";
 import { availableParallelism } from "node:os";
 import { dirname, extname, join, normalize, relative, resolve } from "node:path";
@@ -59,9 +60,11 @@ const GL = HAS_GPU
 const SEGMENT = Number(flag("--segment") ?? 4);
 const plan = getDoc(film, "storyboard") ?? {};
 // The visual template the film is made in (templates/<key>/template.json): its finishing pass and its frame steps.
-const lookFile = plan.template ? join(workspace, "templates", plan.template, "template.json") : null;
-if (lookFile && !existsSync(lookFile)) throw new Error(`the storyboard names the template "${plan.template}", but ${lookFile} is missing`);
-const look = lookFile ? JSON.parse(readFileSync(lookFile, "utf8")) : {};
+// The template schema lives in SQLite (registry.py schema put template), so a broken asset fails here, not mid-render.
+const template = readTemplate(film, plan.template);
+if (plan.template && !template.file) throw new Error(`the storyboard names the template "${plan.template}", but ${join(workspace, "templates", plan.template, "template.json")} is missing`);
+if (template && !template.ok) throw new Error(`templates/${plan.template}/template.json does not match the template schema:\n  ${template.errors.join("\n  ")}`);
+const look = template?.body ?? {};
 // The page's own clock (kit/engine/clock.js, from reanimate). Math.random is always seeded, so whatever a film scatters
 // as it loads is the same in every browser that renders a segment. With "clock": "virtual" in the storyboard, timers,
 // requestAnimationFrame, CSS and Web Animations, <video> and Date follow the film's time too.
