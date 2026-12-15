@@ -32,17 +32,17 @@ import { join, resolve } from "node:path";
 import { estimateWordTimes, languageCodeFor, performVertex, rateFromMime, transcribeWords } from "./vertex.mjs";
 import { getDoc, putDoc } from "../tools/store.mjs";
 import { applyTimes, buildTimeline, cutOf, round } from "./timeline.mjs";
+import { cli } from "../tools/cli.mjs";
 
-const args = process.argv.slice(2);
-const flag = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+const { args, has, flag } = cli();
 const film = resolve(args.find((arg, i) => !arg.startsWith("--") && !["--take", "--words"].includes(args[i - 1]) && existsSync(arg)) ?? ".");
 const sb = getDoc(film, "storyboard");
 if (!sb) throw new Error("pass the film's folder (the one with its storyboard document)");
 const dir = join(film, "voice");
 let manifest = getDoc(film, "voice");
 if (manifest && manifest.invalidated) manifest = null;
-const vertex = args.includes("--vertex");
-const estimate = args.includes("--estimate-words");
+const vertex = has("--vertex");
+const estimate = has("--estimate-words");
 
 // How the cut sits on the voice (kit/audio/timeline.mjs).
 const cut = cutOf(sb);
@@ -108,7 +108,7 @@ function sha() {
   return createHash("sha256").update(body).digest("hex").slice(0, 16);
 }
 
-if (args.includes("--script")) {
+if (has("--script")) {
   const script = sb.voice?.provider === "vertex" ? vertexTakeText() : takeText();
   console.log(JSON.stringify({ voice: sb.voice ?? null, characters: script.length, take: script, shots: speaking.map((shot) => ({ id: shot.id, text: shot.voice })) }, null, 2));
   process.exit(0);
@@ -193,7 +193,7 @@ function store(takeFile, heard, source) {
   manifest = { version: 2, voice: sb.voice ?? null, sha: sha(), source, take: { file: "take.mp3", duration: round(duration) }, agreement: round(agreement), missed, lines };
 }
 
-if (args.includes("--take")) {
+if (has("--take")) {
   const takeFile = await bring(flag("--take"), "take.mp3");
   if (!flag("--words")) throw new Error("--take needs --words: the time of every word in the take (transcribe it with word times, then pass that file or URL)");
   const wordsFile = await bring(flag("--words"), "words.json");
@@ -203,10 +203,10 @@ if (args.includes("--take")) {
 }
 
 // ── Vertex AI: one Gemini TTS take, then its word times ────────────────────
-if (args.includes("--transcribe") || (args.includes("--generate") && vertex)) {
+if (has("--transcribe") || (has("--generate") && vertex)) {
   if (!speaking.length) throw new Error("this film has no spoken lines: there is nothing to transcribe");
   const takeFile = join(dir, "take.mp3");
-  if (args.includes("--generate")) {
+  if (has("--generate")) {
     if (sb.voice?.provider !== "vertex") throw new Error('--vertex needs the storyboard to name the provider: "voice": { "provider": "vertex", "voice_id": "Kore", "model": "gemini-2.5-flash-preview-tts", "language": "..." }');
     const performed = await performVertex({ text: vertexTakeText(), voice: sb.voice });
     writeTake(performed, takeFile);
@@ -242,7 +242,7 @@ if (args.includes("--transcribe") || (args.includes("--generate") && vertex)) {
   if (fromVertex) manifest.provider = "vertex";
   manifest.estimated = estimated;
   if (estimated) manifest.agreement = null;
-} else if (args.includes("--generate")) {
+} else if (has("--generate")) {
   if (sb.voice?.provider === "vertex") throw new Error("this film's voice is on Vertex: run --generate --vertex (or --transcribe)");
   const apiKey = process.env.ELEVENLABS_API_KEY;
   if (!apiKey) throw new Error("--generate needs ELEVENLABS_API_KEY; without a key, perform the text from --script with a speech connector and hand it back with --take and --words");
@@ -322,7 +322,7 @@ function retime() {
 
 // Shots split, joined or renamed after the take, with the words unchanged: the take still fits, so match its words
 // to the shots again before cutting.
-if (manifest?.version === 2 && args.includes("--retime") && speaking.some((shot) => !manifest.lines[shot.id])) {
+if (manifest?.version === 2 && has("--retime") && speaking.some((shot) => !manifest.lines[shot.id])) {
   const wordsDoc = getDoc(film, "words");
   if (!wordsDoc) throw new Error("the shots changed since the take and the words document is missing: hand the take back with --take and --words");
   const kept = { provider: manifest.provider, estimated: manifest.estimated };
@@ -334,7 +334,7 @@ if (manifest?.version === 2 && args.includes("--retime") && speaking.some((shot)
   }
 }
 
-if (manifest?.version === 2 && (args.includes("--take") || args.includes("--generate") || args.includes("--transcribe") || args.includes("--retime"))) {
+if (manifest?.version === 2 && (has("--take") || has("--generate") || has("--transcribe") || has("--retime"))) {
   const plan = retime();
   console.log(`retimed: ${shots.length} shots, ${plan.duration.toFixed(2)} s, the take in ${plan.pieces.length} stretch(es)`);
   for (const junk of [".incoming-take", ".incoming-words"]) rmSync(join(dir, junk), { force: true });

@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { decode, decodeVideo, deltaE, hexToLab, listFrames, probeVideo } from "./analysis.mjs";
 import { getDoc } from "./store.mjs";
 import { lookOf, motionOf, shoot, uri } from "./reference.mjs";
+import { cli } from "./cli.mjs";
 
 // How far a film may sit from its template before it is called a drift. The golden stills of a concept template are
 // posters (a title and one picture), so the limits leave room for a different composition: they catch a wrong stage,
@@ -125,8 +126,7 @@ export async function lookmatch(filmDir, { template: key, frames: count = 8, she
 
 // realpath both sides: macOS hands out /var/folders/... temp paths whose real home is /private/var/...
 if (process.argv[1] && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])) {
-  const args = process.argv.slice(2);
-  const flag = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+  const { args, has, flag } = cli();
   const dir = args.find((a, i) => !a.startsWith("--") && !(i > 0 && ["--template", "--frames"].includes(args[i - 1])));
   if (!dir) {
     console.log("node kit/tools/lookmatch.mjs films/NAME [--template KEY] [--frames 8] [--strict]");
@@ -134,5 +134,5 @@ if (process.argv[1] && realpathSync(fileURLToPath(import.meta.url)) === realpath
   }
   const { lines, drifts } = await lookmatch(dir, { template: flag("--template"), frames: Number(flag("--frames") ?? 8) });
   console.log(lines.join("\n"));
-  if (drifts && args.includes("--strict")) process.exitCode = 1;
+  if (drifts && has("--strict")) process.exitCode = 1;
 }

@@ -21,9 +21,9 @@ import { join, relative, resolve } from "node:path";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getDoc } from "../tools/store.mjs";
+import { cli } from "../tools/cli.mjs";
 
-const args = process.argv.slice(2);
-const flag = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+const { args, flag } = cli();
 const film = resolve(args.find((arg, i) => !arg.startsWith("--") && args[i - 1] !== "--prompt" && existsSync(arg)) ?? ".");
 const sb = getDoc(film, "storyboard");
 if (!sb) throw new Error("pass the film's folder (the one with its storyboard document)");

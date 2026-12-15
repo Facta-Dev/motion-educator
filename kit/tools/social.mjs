@@ -8,9 +8,9 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { getDoc } from "./store.mjs";
+import { cli } from "./cli.mjs";
 
-const args = process.argv.slice(2);
-const flag = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+const { args, flag } = cli();
 const film = resolve(args.find((arg) => !arg.startsWith("--") && existsSync(arg)) ?? ".");
 const sb = getDoc(film, "storyboard");
 if (!sb) throw new Error("pass the film's folder (the one with its storyboard document)");

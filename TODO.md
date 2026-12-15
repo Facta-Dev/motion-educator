@@ -109,8 +109,11 @@ Remaining:
 - [ ] **Keep `motion.js` a facade.** If scene helpers grow, extract groups
   (text, counters, shapes) into `kit/engine/scene/*.js` rather than letting
   the facade exceed ~600 lines.
-- [ ] **Shared CLI parsing.** The tools repeat argument parsing and `--help`
-  handling; extract `kit/tools/cli.mjs` without changing flags or output.
+- [x] **Shared CLI parsing.** `kit/tools/cli.mjs` gives `args`, `has`, `flag` and
+  `positional`; the repeated `process.argv.slice(2)`/`flag` block is gone from
+  render, storyboard, make, social, check, lookmatch, voice and music. The
+  tools with a genuinely different grammar (reference, new, farm, anatomy)
+  keep their own parsers. Flags and usage text are unchanged.
 
 ## P1 — Series production (outside this repo)
 

@@ -15,8 +15,9 @@ import { sketch } from "./sketch.mjs";
 import { getDoc } from "./store.mjs";
 import { checkStoryboard } from "./storyboard-gate.mjs";
 import { findTemplate } from "./template.mjs";
+import { cli } from "./cli.mjs";
 
-const args = process.argv.slice(2);
+const { args, has } = cli();
 const film = resolve(args.find((arg) => !arg.startsWith("--")) ?? ".");
 const sb = getDoc(film, "storyboard");
 if (!sb) throw new Error(`no storyboard document in ${film} (registry or storyboard.json)`);
@@ -132,7 +133,7 @@ for (const line of errors) console.error(`error  ${line}`);
 for (const line of warns) console.warn(`warn   ${line}`);
 console.log(`${shots.length} shots, ${frameCount} frames, ${sb.duration} s, ${errors.length} errors, ${warns.length} warnings -> ${join(film, "storyboard.html")}`);
 
-if (args.includes("--png")) {
+if (has("--png")) {
   const { chromium } = createRequire(import.meta.url)("playwright");
   const dir = join(film, "storyboard");
   mkdirSync(dir, { recursive: true });

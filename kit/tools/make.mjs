@@ -13,16 +13,17 @@ import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { exportDocs, getDoc, importDocs, syncFilm } from "./store.mjs";
+import { cli } from "./cli.mjs";
 
-const args = process.argv.slice(2);
+const { args, has, flag } = cli();
 const film = resolve(args.find((arg) => !arg.startsWith("--") && existsSync(arg)) ?? ".");
 const kit = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const name = basename(film);
-const draft = args.includes("--draft");
-const only = args.includes("--only") ? ["--only", args[args.indexOf("--only") + 1]] : [];
+const draft = has("--draft");
+const only = has("--only") ? ["--only", flag("--only")] : [];
 // Passed on to the renderer as given.
-const jobs = args.includes("--jobs") ? ["--jobs", args[args.indexOf("--jobs") + 1]] : [];
-const link = args.includes("--link") ? ["--link", args[args.indexOf("--link") + 1]] : [];
+const jobs = has("--jobs") ? ["--jobs", flag("--jobs")] : [];
+const link = has("--link") ? ["--link", flag("--link")] : [];
 // Capture any file a builder or a person edited into the database before reading it.
 syncFilm(film);
 importDocs(film);

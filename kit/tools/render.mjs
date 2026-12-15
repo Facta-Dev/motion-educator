@@ -25,12 +25,12 @@ import { createServer } from "node:http";
 import { getDoc, getDocMeta } from "./store.mjs";
 import { skipsFilmFile, sourceFingerprint } from "./cache.mjs";
 import { readTemplate } from "./template.mjs";
+import { cli } from "./cli.mjs";
 import { createRequire } from "node:module";
 import { availableParallelism } from "node:os";
 import { dirname, extname, join, normalize, relative, resolve } from "node:path";
 
-const args = process.argv.slice(2);
-const flag = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+const { args, has, flag } = cli();
 const film = resolve(args.find((arg) => !arg.startsWith("--") && existsSync(join(arg, "index.html"))) ?? ".");
 if (!existsSync(join(film, "index.html"))) throw new Error(`no index.html in ${film}: pass the film's folder`);
 // The workspace is the nearest folder above the film that holds the kit; the film's pages load everything from it.
@@ -49,7 +49,7 @@ const jobs = Number(flag("--jobs") ?? Math.min(4, availableParallelism()));
 // the same pixels). A CPU-only Linux machine needs it installed: apt install mesa-vulkan-drivers.
 const LAVAPIPE = ["/usr/share/vulkan/icd.d/lvp_icd.json", "/etc/vulkan/icd.d/lvp_icd.json"].find(existsSync);
 const HAS_GPU = process.platform === "darwin" || process.platform === "win32" || existsSync("/dev/nvidia0") || (existsSync("/dev/dri") && readdirSync("/dev/dri").some((name) => name.startsWith("renderD")));
-if (!HAS_GPU && !LAVAPIPE && !args.includes("--serve")) throw new Error("no GPU and no Mesa lavapipe on this machine: install it (Debian/Ubuntu: apt install mesa-vulkan-drivers), or render on a bigger machine (kit/tools/farm.mjs)");
+if (!HAS_GPU && !LAVAPIPE && !has("--serve")) throw new Error("no GPU and no Mesa lavapipe on this machine: install it (Debian/Ubuntu: apt install mesa-vulkan-drivers), or render on a bigger machine (kit/tools/farm.mjs)");
 const GL = HAS_GPU
   ? { args: ["--ignore-gpu-blocklist", "--enable-gpu", "--use-gl=angle"], env: {} }
   : {
@@ -91,10 +91,10 @@ const server = createServer((req, res) => {
   res.writeHead(200, { "content-type": TYPES[extname(file)] ?? "application/octet-stream", "cache-control": "no-store" });
   createReadStream(file).pipe(res);
 });
-await new Promise((ready) => server.listen(args.includes("--serve") ? Number(flag("--port") ?? 4700) : 0, "127.0.0.1", ready));
+await new Promise((ready) => server.listen(has("--serve") ? Number(flag("--port") ?? 4700) : 0, "127.0.0.1", ready));
 const url = `http://127.0.0.1:${server.address().port}/${relative(workspace, film).split("\\").join("/")}/index.html`;
 
-if (args.includes("--serve")) {
+if (has("--serve")) {
   console.log(`${url}#play`);
 } else {
   const { chromium } = createRequire(import.meta.url)("playwright");
@@ -187,11 +187,11 @@ if (args.includes("--serve")) {
   if (bloom > 0) steps.push(`format=gbrp,split[a][b];[b]scale=${W / 4}:${H / 4},curves=all='0/0 0.56/0 1/1',gblur=sigma=6.5,scale=${W}:${H}:flags=bicubic[glow];[a][glow]blend=all_mode=screen:all_opacity=${bloom}`);
   if (grainAmount > 0) steps.push(`noise=alls=${grainAmount}:allf=t`);
   const FINISH = steps.length ? `${steps.join(",")},format=yuv420p` : "";
-  const finish = args.includes("--raw") || !FINISH ? ["-pix_fmt", "yuv420p"] : ["-filter_complex", FINISH];
+  const finish = has("--raw") || !FINISH ? ["-pix_fmt", "yuv420p"] : ["-filter_complex", FINISH];
 
   // In time order: a film whose state cannot run backwards would draw a wrong frame after a seek back.
   const stills = flag("--stills")?.split(",").map(Number).sort((a, b) => a - b);
-  if (args.includes("--events")) {
+  if (has("--events")) {
     const { browser, page } = await openFilm();
     const events = await page.evaluate(() => (window.__events ?? []).slice().sort((a, b) => a.at - b.at));
     writeFileSync(join(film, "events.json"), `${JSON.stringify(events, null, 0).replaceAll("},{", "},\n{")}\n`);
@@ -201,7 +201,7 @@ if (args.includes("--serve")) {
     const dir = flag("--dir") ? out : join(out, "stills");
     mkdirSync(dir, { recursive: true });
     const { browser, page } = await openFilm();
-    if (args.includes("--safe")) await page.evaluate(() => document.documentElement.setAttribute("data-safe", ""));
+    if (has("--safe")) await page.evaluate(() => document.documentElement.setAttribute("data-safe", ""));
     for (const time of stills) {
       await seek(page, time);
       const raw = join(dir, `.raw-${time.toFixed(2)}.png`);
@@ -238,7 +238,7 @@ if (args.includes("--serve")) {
     if (plan.template) walk(join(workspace, "templates", plan.template), () => false);
     const doc = getDocMeta(film, "storyboard");
     if (!doc && existsSync(join(film, "storyboard.json"))) files.push(["storyboard.json", readFileSync(join(film, "storyboard.json"))]);
-    const source = sourceFingerprint({ files, storyboard: doc, format: `${W}x${H}`, fps, segment: SEGMENT, raw: args.includes("--raw") });
+    const source = sourceFingerprint({ files, storyboard: doc, format: `${W}x${H}`, fps, segment: SEGMENT, raw: has("--raw") });
     const stamp = join(segDir, `source-${fps}.sha`);
     const unchanged = existsSync(stamp) && readFileSync(stamp, "utf8") === source;
     const wanted = [];
@@ -247,7 +247,7 @@ if (args.includes("--serve")) {
       // so an interrupted render resumes where it stopped), or by the whole render's stamp (older renders).
       const own = `${file(i)}.sha`;
       const current = existsSync(own) ? readFileSync(own, "utf8") === source : unchanged;
-      const touches = only ? only.some(([a, b]) => i * SEGMENT < b && (i + 1) * SEGMENT > a) : args.includes("--force") || !current;
+      const touches = only ? only.some(([a, b]) => i * SEGMENT < b && (i + 1) * SEGMENT > a) : has("--force") || !current;
       if (touches || !existsSync(file(i))) wanted.push(i);
     }
     if (!wanted.length) console.log("nothing the picture is made from has changed: every segment is reused (--force renders them anyway)");

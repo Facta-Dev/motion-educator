@@ -10,8 +10,10 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { getDoc } from "./store.mjs";
 import { readTemplate } from "./template.mjs";
+import { cli } from "./cli.mjs";
 
-const film = resolve(process.argv[2] ?? ".");
+const { positional } = cli();
+const film = resolve(positional() ?? ".");
 const picture = join(film, "out", "picture.mp4");
 if (!existsSync(picture)) throw new Error(`no ${picture}: render the film first`);
 const probe = (file, entries) => execFileSync("ffprobe", ["-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries", entries, "-of", "csv=p=0", file]).toString().trim();
