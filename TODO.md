@@ -99,9 +99,11 @@ Remaining:
 
 ## P1 — Godfiles and cohesion
 
-- [ ] **Split `kit/engine/tissue3d.js` (2,371 lines)** by concern: topology and
-  geometry, materials, scale/LOD. Keep a thin `index.js`; verify with golden
-  stills and a lookmatch pass.
+- [x] **Split `kit/engine/tissue3d.js` (2,371 lines)** into
+  `tissue/topology.js`, `tissue/geometry.js`, `tissue/materials.js` and
+  `tissue/levels.js`; `tissue3d.js` is the 82-line index. A muscle still and a
+  sarcomere still are byte-identical before and after; all six builders build;
+  lookmatch passes.
 - [ ] **Review `kit/engine/parts3d.js` (736)** for material-recipe extraction;
   only if the split keeps call sites simpler.
 - [ ] **Keep `motion.js` a facade.** If scene helpers grow, extract groups
