@@ -16,6 +16,50 @@ delivered, and the state each pipeline run left behind.
 
 The database is SQLite (WAL); it uses only the Python standard library.
 
+## Layers: ports and adapters
+
+The registry is split so SQL has exactly one home:
+
+```
+kit/tools/registry.py    CLI: argparse, output strings, composition root
+kit/domain/services.py   application rules, behind the Protocols
+kit/domain/ports.py      ProjectRepository, FilmRepository, ..., UnitOfWork
+kit/data/sqlite.py       SqliteStore: every query; connect/tx/default_db
+kit/data/schema.sql      all DDL and the current_* views (user_version = 6)
+kit/data/seed.py         built-in schemas and the season-3 plan
+```
+
+**No SQL outside `kit/data`.** New queries go on `SqliteStore`; services never
+import `sqlite3`. `registry.py` keeps the old helper names as thin wrappers
+(`connect`, `tx`, `default_db`, `current_doc`, `film_row`, `doc_put_raw`,
+`pdoc_put_raw`, `validate`, `read_film`, `validate_doc`, `_doc_import`,
+`backup_db`) so `mix.py` and the tests keep working.
+
+## Storage layout and compression
+
+Document bodies (`documents` and `project_documents`) are stored
+zlib-compressed. The `encoding` column is `'zlib'`; `'plain'` exists only for
+migration. The sha256 is computed over the **plaintext** body, so versions,
+`doc verify` and existing hashes are unchanged. Readers (`doc get`,
+`pdoc get`, `doc export`, `mix.py`, `store.mjs`) decompress transparently;
+`doc put` and `pdoc put` compress on write.
+
+`connect()` migrates a version-5 database on open: it adds `encoding`,
+compresses every plaintext row in one transaction, and keeps the plaintext
+sha. The same sweep is explicit and idempotent; `--vacuum` reclaims the pages
+afterwards (VACUUM cannot run inside a transaction):
+
+```sh
+python3 kit/tools/registry.py compress --vacuum
+# compress: N document(s) compressed
+# compress: vacuum done
+```
+
+A second run reports `0 document(s) compressed`. On the production database
+(123.7 MB, 120.9 MB of documents, 115 MB of storyboard versions) this is
+expected to land around 15–20 MB, because storyboards and pair state are
+highly repetitive JSON.
+
 ## Documents: the database is the source of truth
 
 The per-film JSON contracts are stored as versioned documents, not as separate
@@ -53,7 +97,8 @@ python3 kit/tools/registry.py doc validate FILM
 
 Every command runs inside one transaction (`BEGIN`/`COMMIT`, `BEGIN IMMEDIATE`
 for document writes); nested calls join the open transaction. A failed import
-or a stale version rolls back whole, leaving no half-written state.
+or a stale version rolls back whole, leaving no half-written state. `backup`
+and `compress --vacuum` run their `VACUUM` outside a transaction.
 
 File copies are **exports**, not sources. `doc export` regenerates them for
 tools that have not been ported yet; `doc verify` compares each file's hash
@@ -124,6 +169,7 @@ python3 kit/tools/registry.py project add otro-proyecto --root ~/work/otro
 | `import-series SLUG --root MOTION_FILMS_ROOT` | Walk `films/series-*` and `series-work/pairs/*.json`; sync films and keep each pair's full JSON in `runs.state_json`. |
 | `import-deliveries SLUG --root SERIES_ROOT` | Match each film to `SERIES_ROOT/<lang>/NN-slug` and record the delivery. |
 | `backup [--to PATH]` | Write a consistent copy with `VACUUM INTO` (default: `registry.db.bak-TIMESTAMP` next to the database); refuses to overwrite. |
+| `compress [--vacuum]` | Compress any plaintext document rows in one transaction (idempotent); `--vacuum` then reclaims the freed pages. |
 | `self-test` | Build a temporary database and exercise sync/review/deliver. |
 
 ## Pipeline hook
@@ -146,10 +192,15 @@ outside any project prints a warning and the build still succeeds.
   title, promise, target seconds and word budgets, beat map, sources, status
   (`planned` → `scripted` → `voiced` → `rendered` → `reviewed` → `delivered`)
   and batch. The plan is data, not a markdown file.
+- `documents` — one row per kind and version, body zlib-compressed
+  (`encoding = 'zlib'`), sha256 over the plaintext body;
+  `current_documents` points at the newest.
 - `project_documents` — versioned project-level data that used to live in
   markdown/JSON files: the numbers sheet, per-episode fact sheets, pair
   states, season plans, reuse/product inventories, queue and process notes,
-  and evidence artifacts. Same append-only/versioned shape as film documents.
+  and evidence artifacts. Same append-only/versioned shape and compression as
+  film documents. `schemas`/`current_schemas` hold the JSON schemas (plaintext
+  — they are small).
 
 ## Project documents
 
@@ -163,8 +214,9 @@ python3 kit/tools/registry.py pdoc export numbers --out numbers.md --project el-
 
 `pdoc import` captures the known data files under `series-work/` (numbers,
 `pairs/*-numbers.md`, `pairs/*.json`, season plans, `reuse.md`,
-`product-sources.md`, `pack_inventory.json`, process notes and evidence). The
-files become exports/history; the database is the source of truth.
+`product-sources.md`, `pack_inventory.json`, every other
+`season-3/*.json` such as `voice-status.json`, process notes and evidence).
+The files become exports/history; the database is the source of truth.
 
 ## Season plans
 

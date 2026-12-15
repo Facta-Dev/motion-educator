@@ -1,0 +1,455 @@
+"""SQLite storage: connection helpers and the concrete store adapter.
+
+All SQL lives in this module and in ``schema.sql``. Document bodies are stored
+zlib-compressed (``encoding = 'zlib'``); the sha256 is computed over the
+plaintext body, and every reader decompresses transparently.
+"""
+import os
+import sqlite3
+import zlib
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .seed import seed_schemas
+
+DEFAULT_DB = os.environ.get("MOTION_REGISTRY_DB", os.path.expanduser("~/.motion-educator/registry.db"))
+SCHEMA_VERSION = 6
+SCHEMA = (Path(__file__).with_name("schema.sql")).read_text()
+
+
+def compress_body(raw):
+    """Compress a document body (plaintext str) for storage."""
+    return zlib.compress(raw.encode())
+
+
+def decompress_body(body):
+    """Return the plaintext body from either storage form."""
+    if isinstance(body, str):
+        return body
+    return zlib.decompress(bytes(body)).decode()
+
+
+def default_db():
+    env = os.environ.get("MOTION_REGISTRY_DB")
+    if env:
+        return env
+    here = Path.cwd()
+    for parent in (here, *here.parents):
+        candidate = parent / ".motion" / "registry.db"
+        if candidate.exists():
+            return str(candidate)
+    return os.path.expanduser("~/.motion-educator/registry.db")
+
+
+def backup_db(conn, path, dest=None):
+    """One consistent copy (VACUUM INTO), before a migration or a commit."""
+    path = Path(path)
+    if str(path) == ":memory:":
+        return None
+    dest = Path(dest) if dest else Path(f"{path}.bak-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        raise SystemExit(f"registry: backup target already exists: {dest}")
+    conn.execute("VACUUM INTO ?", (str(dest),))
+    return dest
+
+
+def connect(path):
+    path = Path(os.path.expanduser(path))
+    existed = path.exists()
+    version = 0
+    if existed:
+        probe = sqlite3.connect(path)
+        try:
+            version = probe.execute("PRAGMA user_version").fetchone()[0]
+        finally:
+            probe.close()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=60000")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    # A database written by an older schema is copied before it is migrated.
+    if existed and version < 3:
+        backup_db(conn, path)
+    conn.executescript(SCHEMA)
+    store = SqliteStore(conn)
+    if existed and _encoding_migration_needed(conn):
+        _migrate_encoding(conn)
+    seed_schemas(store)
+    return conn
+
+
+@contextmanager
+def tx(conn, immediate=False):
+    """One transaction per command; nested calls join the open one."""
+    if conn.in_transaction:
+        yield
+        return
+    conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+    try:
+        yield
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def _columns(conn, table):
+    return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _encoding_migration_needed(conn):
+    return any("encoding" not in _columns(conn, table)
+               for table in ("documents", "project_documents"))
+
+
+def _compress_plain_rows(conn):
+    """Compress every plaintext document row; returns how many it changed."""
+    compressed = 0
+    for table in ("documents", "project_documents"):
+        rows = conn.execute(
+            f"SELECT id, body FROM {table} WHERE encoding IS NULL OR encoding != 'zlib'"
+        ).fetchall()
+        for row in rows:
+            body = row["body"]
+            if isinstance(body, str):
+                conn.execute(
+                    f"UPDATE {table} SET body=?, encoding='zlib' WHERE id=?",
+                    (compress_body(body), row["id"]),
+                )
+            else:
+                # Already a blob but mislabelled: only the marker is missing.
+                conn.execute(f"UPDATE {table} SET encoding='zlib' WHERE id=?", (row["id"],))
+            compressed += 1
+    return compressed
+
+
+def _migrate_encoding(conn):
+    """Add the encoding column to a version-5 database and compress its rows."""
+    with tx(conn):
+        for table in ("documents", "project_documents"):
+            if "encoding" not in _columns(conn, table):
+                conn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN encoding TEXT NOT NULL DEFAULT 'plain'"
+                )
+        _compress_plain_rows(conn)
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+
+def _decode(row):
+    """A row mapping with the document body decompressed."""
+    if row is None:
+        return None
+    row = dict(row)
+    if "body" in row:
+        row["body"] = decompress_body(row["body"])
+    return row
+
+
+class SqliteStore:
+    """Every registry query, behind one object. Satisfies kit.domain.ports."""
+
+    def __init__(self, conn):
+        self.conn = conn
+
+    # -- unit of work -----------------------------------------------------
+
+    @contextmanager
+    def transaction(self, immediate=False):
+        with tx(self.conn, immediate):
+            yield
+
+    def compress_plain_documents(self):
+        with self.transaction():
+            return _compress_plain_rows(self.conn)
+
+    def vacuum(self):
+        # VACUUM cannot run inside a transaction; the caller opens none.
+        self.conn.execute("VACUUM")
+
+    def schema_version(self):
+        return self.conn.execute("PRAGMA user_version").fetchone()[0]
+
+    def database_path(self):
+        row = self.conn.execute("PRAGMA database_list").fetchone()
+        return row["file"] if row else ""
+
+    # -- projects ---------------------------------------------------------
+
+    def upsert_project(self, slug, title, root, repo_url, upstream_url, created_at, updated_at):
+        self.conn.execute(
+            """INSERT INTO projects (slug, title, root, repo_url, upstream_url, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(slug) DO UPDATE SET title=excluded.title, root=excluded.root,
+                 repo_url=excluded.repo_url, upstream_url=excluded.upstream_url, updated_at=excluded.updated_at""",
+            (slug, title, root, repo_url, upstream_url, created_at, updated_at),
+        )
+
+    def upsert_project_setup(self, slug, title, root, repo_url, created_at, updated_at):
+        self.conn.execute(
+            """INSERT INTO projects (slug, title, root, repo_url, created_at, updated_at)
+               VALUES (?,?,?,?,?,?)
+               ON CONFLICT(slug) DO UPDATE SET title=excluded.title, root=excluded.root,
+                 repo_url=excluded.repo_url, updated_at=excluded.updated_at""",
+            (slug, title, root, repo_url, created_at, updated_at),
+        )
+
+    def project_by_slug(self, slug):
+        return self.conn.execute("SELECT * FROM projects WHERE slug = ?", (slug,)).fetchone()
+
+    def projects_by_root_length(self):
+        return self.conn.execute("SELECT * FROM projects ORDER BY length(root) DESC").fetchall()
+
+    def project_slugs(self):
+        return self.conn.execute("SELECT slug FROM projects ORDER BY slug").fetchall()
+
+    def project_list(self):
+        return self.conn.execute(
+            """SELECT p.*, count(f.id) AS films FROM projects p
+               LEFT JOIN films f ON f.project_id = p.id GROUP BY p.id ORDER BY p.slug"""
+        ).fetchall()
+
+    # -- films ------------------------------------------------------------
+
+    def film_id_by_path(self, path):
+        return self.conn.execute("SELECT id FROM films WHERE path=?", (path,)).fetchone()
+
+    def film_row(self, project_id, slug):
+        return self.conn.execute(
+            "SELECT * FROM films WHERE project_id = ? AND slug = ?", (project_id, slug)
+        ).fetchone()
+
+    def upsert_film(self, project_id, slug, episode, language, path, title, updated_at):
+        self.conn.execute(
+            """INSERT INTO films (project_id, slug, episode, language, path, title, status, updated_at)
+               VALUES (?,?,?,?,?,?,'draft',?)
+               ON CONFLICT(project_id, slug) DO UPDATE SET episode=excluded.episode,
+                 language=excluded.language, path=excluded.path, title=excluded.title, updated_at=excluded.updated_at""",
+            (project_id, slug, episode, language, path, title, updated_at),
+        )
+
+    def upsert_film_sync(self, project_id, slug, episode, language, path, title, status,
+                         duration_s, frames, fps, shots, facts, wpm, stt_agreement, lufs,
+                         true_peak, effects, kit_version, as_of, storyboard_hash, updated_at,
+                         status_rank, existing_rank):
+        self.conn.execute(
+            """INSERT INTO films (project_id, slug, episode, language, path, title, status, duration_s,
+                 frames, fps, shots, facts, wpm, stt_agreement, lufs, true_peak, effects,
+                 kit_version, as_of, storyboard_hash, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(project_id, slug) DO UPDATE SET
+                 episode=excluded.episode, language=excluded.language, path=excluded.path,
+                 title=excluded.title, status=CASE WHEN ? >= ? THEN excluded.status ELSE films.status END,
+                 duration_s=excluded.duration_s, frames=excluded.frames, fps=excluded.fps,
+                 shots=excluded.shots, facts=excluded.facts, wpm=excluded.wpm,
+                 stt_agreement=excluded.stt_agreement, lufs=excluded.lufs, true_peak=excluded.true_peak,
+                 effects=excluded.effects, storyboard_hash=excluded.storyboard_hash, updated_at=excluded.updated_at""",
+            (project_id, slug, episode, language, path, title, status, duration_s,
+             frames, fps, shots, facts, wpm, stt_agreement, lufs, true_peak, effects,
+             kit_version, as_of, storyboard_hash, updated_at, status_rank, existing_rank),
+        )
+
+    def update_film_status(self, film_id, status, updated_at):
+        self.conn.execute("UPDATE films SET status=?, updated_at=? WHERE id=?",
+                          (status, updated_at, film_id))
+
+    def update_film_kit(self, film_id, kit_version, as_of):
+        self.conn.execute("UPDATE films SET kit_version=?, as_of=? WHERE id=?",
+                          (kit_version, as_of, film_id))
+
+    def films_for_project(self, slug):
+        return self.conn.execute(
+            """SELECT f.* FROM films f JOIN projects p ON p.id=f.project_id
+               WHERE p.slug=? ORDER BY f.episode, f.language""", (slug,)).fetchall()
+
+    def film_statuses_like(self, pattern):
+        return self.conn.execute("SELECT status FROM films WHERE slug LIKE ?", (pattern,)).fetchall()
+
+    def status_rows(self, project=None):
+        where, params = "", []
+        if project:
+            where, params = "WHERE p.slug = ?", [project]
+        return self.conn.execute(
+            f"""SELECT p.slug AS project, f.*,
+                  (SELECT verdict FROM reviews r WHERE r.film_id=f.id ORDER BY round DESC, id DESC LIMIT 1) AS verdict,
+                  (SELECT count(*) FROM deliveries d WHERE d.film_id=f.id) AS deliveries
+                FROM films f JOIN projects p ON p.id=f.project_id {where}
+                ORDER BY p.slug, f.episode, f.language""",
+            params,
+        ).fetchall()
+
+    def films(self):
+        return self.conn.execute("SELECT * FROM films").fetchall()
+
+    def delivery_count(self):
+        return self.conn.execute("SELECT count(*) FROM deliveries").fetchone()[0]
+
+    # -- reviews, deliveries, runs ---------------------------------------
+
+    def upsert_review(self, film_id, round, verdict, summary, findings, reviewer, created_at):
+        self.conn.execute(
+            """INSERT INTO reviews (film_id, round, verdict, summary, findings_json, reviewer, created_at)
+               VALUES (?,?,?,?,?,?,?)
+               ON CONFLICT(film_id, round, verdict) DO UPDATE SET
+                 summary=excluded.summary, findings_json=excluded.findings_json, reviewer=excluded.reviewer""",
+            (film_id, round, verdict, summary, findings, reviewer, created_at),
+        )
+
+    def upsert_delivery(self, film_id, destination, note, delivered_at):
+        self.conn.execute(
+            """INSERT INTO deliveries (film_id, destination, note, delivered_at) VALUES (?,?,?,?)
+               ON CONFLICT(film_id, destination) DO UPDATE SET note=excluded.note, delivered_at=excluded.delivered_at""",
+            (film_id, destination, note, delivered_at),
+        )
+
+    def upsert_run(self, film_id, stage, status, note, created_at):
+        self.conn.execute(
+            """INSERT INTO runs (film_id, stage, status, note, created_at) VALUES (?,?,?,?,?)
+               ON CONFLICT(film_id, stage, note) DO UPDATE SET status=excluded.status""",
+            (film_id, stage, status, note, created_at),
+        )
+
+    def upsert_run_state(self, film_id, stage, status, note, state_json, created_at):
+        self.conn.execute(
+            """INSERT INTO runs (film_id, stage, status, note, state_json, created_at)
+               VALUES (?,?,?,?,?,?)
+               ON CONFLICT(film_id, stage, note) DO UPDATE SET
+                 status=excluded.status, state_json=excluded.state_json""",
+            (film_id, stage, status, note, state_json, created_at),
+        )
+
+    # -- film documents ---------------------------------------------------
+
+    def current_document(self, film_id, kind):
+        return _decode(self.conn.execute(
+            "SELECT * FROM current_documents WHERE film_id=? AND kind=?", (film_id, kind)
+        ).fetchone())
+
+    def current_documents(self, film_id):
+        rows = self.conn.execute(
+            "SELECT * FROM current_documents WHERE film_id=? ORDER BY kind", (film_id,)
+        ).fetchall()
+        return [_decode(row) for row in rows]
+
+    def document_metadata(self, film_id):
+        # Metadata only: listing must not decompress every stored body.
+        return self.conn.execute(
+            "SELECT kind, version, sha256, created_at FROM current_documents WHERE film_id=? ORDER BY kind",
+            (film_id,),
+        ).fetchall()
+
+    def insert_document(self, film_id, kind, version, body, sha256, note, created_at):
+        self.conn.execute(
+            """INSERT INTO documents (film_id, kind, version, body, sha256, note, created_at, encoding)
+               VALUES (?,?,?,?,?,?,?,'zlib')""",
+            (film_id, kind, version, compress_body(body), sha256, note, created_at),
+        )
+
+    # -- schemas ----------------------------------------------------------
+
+    def current_schema(self, kind):
+        return self.conn.execute(
+            "SELECT * FROM current_schemas WHERE kind=?", (kind,)
+        ).fetchone()
+
+    def current_schemas(self):
+        return self.conn.execute(
+            "SELECT kind, version, sha256, created_at FROM current_schemas ORDER BY kind"
+        ).fetchall()
+
+    def insert_schema(self, kind, version, body, sha256, created_at):
+        self.conn.execute(
+            "INSERT INTO schemas (kind, version, body, sha256, created_at) VALUES (?,?,?,?,?)",
+            (kind, version, body, sha256, created_at),
+        )
+
+    def insert_schema_if_absent(self, kind, body, sha256, created_at):
+        self.conn.execute(
+            """INSERT INTO schemas (kind, version, body, sha256, created_at)
+               SELECT ?, 1, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM schemas WHERE kind=?)""",
+            (kind, body, sha256, created_at, kind),
+        )
+
+    def max_schema_version(self, kind):
+        return self.conn.execute(
+            "SELECT MAX(version) AS version FROM schemas WHERE kind=?", (kind,)
+        ).fetchone()
+
+    def current_schema_count(self):
+        return self.conn.execute("SELECT count(*) FROM current_schemas").fetchone()[0]
+
+    # -- plan -------------------------------------------------------------
+
+    def plan_episodes(self, project_id, season, track=None, status=None):
+        where, params = "project_id=? AND season=?", [project_id, season]
+        if track:
+            where += " AND track=?"
+            params.append(track)
+        if status:
+            where += " AND status=?"
+            params.append(status)
+        return self.conn.execute(
+            f"SELECT code, track, status, min_seconds, max_seconds, title FROM plan_episodes WHERE {where} ORDER BY track DESC, code",
+            params,
+        ).fetchall()
+
+    def plan_episode(self, project_id, season, code):
+        return self.conn.execute(
+            "SELECT * FROM plan_episodes WHERE project_id=? AND season=? AND code=?",
+            (project_id, season, code),
+        ).fetchone()
+
+    def insert_plan_episode(self, project_id, season, code, track, slug, title, promise,
+                            min_seconds, max_seconds, word_min, word_max, beats_json,
+                            sources_json, status, batch, notes, updated_at):
+        self.conn.execute(
+            """INSERT INTO plan_episodes (project_id, season, code, track, slug, title, promise,
+                 min_seconds, max_seconds, word_min, word_max, beats_json, sources_json,
+                 status, batch, notes, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (project_id, season, code, track, slug, title, promise, min_seconds, max_seconds,
+             word_min, word_max, beats_json, sources_json, status, batch, notes, updated_at),
+        )
+
+    def update_plan_episode(self, episode_id, track, slug, title, promise, min_seconds,
+                            max_seconds, word_min, word_max, beats_json, sources_json,
+                            status, batch, notes, updated_at):
+        self.conn.execute(
+            """UPDATE plan_episodes SET track=?, slug=?, title=?, promise=?, min_seconds=?, max_seconds=?,
+                 word_min=?, word_max=?, beats_json=?, sources_json=?, status=?, batch=?, notes=?, updated_at=?
+               WHERE id=?""",
+            (track, slug, title, promise, min_seconds, max_seconds, word_min, word_max,
+             beats_json, sources_json, status, batch, notes, updated_at, episode_id),
+        )
+
+    def update_plan_status(self, episode_id, status, updated_at):
+        self.conn.execute("UPDATE plan_episodes SET status=?, updated_at=? WHERE id=?",
+                          (status, updated_at, episode_id))
+
+    def plan_episode_count(self):
+        return self.conn.execute("SELECT count(*) FROM plan_episodes").fetchone()[0]
+
+    # -- project documents ------------------------------------------------
+
+    def current_project_document(self, project_id, kind):
+        return _decode(self.conn.execute(
+            "SELECT * FROM current_project_documents WHERE project_id=? AND kind=?",
+            (project_id, kind),
+        ).fetchone())
+
+    def current_project_documents(self, project_id):
+        return self.conn.execute(
+            """SELECT kind, version, sha256, created_at FROM current_project_documents
+               WHERE project_id=? ORDER BY kind""", (project_id,)
+        ).fetchall()
+
+    def insert_project_document(self, project_id, kind, version, body, sha256, note, created_at):
+        self.conn.execute(
+            """INSERT INTO project_documents (project_id, kind, version, body, sha256, note, created_at, encoding)
+               VALUES (?,?,?,?,?,?,?,'zlib')""",
+            (project_id, kind, version, compress_body(body), sha256, note, created_at),
+        )

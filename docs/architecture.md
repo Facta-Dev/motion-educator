@@ -11,6 +11,40 @@ documents (SQLite)  ->  engine (browser)  ->  renderer (Playwright/FFmpeg)
    tools + audio  <----------------------------  out/ (media)
 ```
 
+## 0. The registry: ports and adapters
+
+The registry is hexagonal, so every caller can use it without knowing SQL:
+
+```
+kit/tools/registry.py     CLI adapter: argparse, composition root, output strings
+          |
+          v
+kit/domain/services.py    application services (film sync, documents, plans, ...)
+kit/domain/ports.py       Protocols: ProjectRepository, FilmRepository,
+                          DocumentRepository, SchemaRepository, PlanRepository,
+                          ProjectDocumentRepository, ReviewRepository,
+                          DeliveryRepository, RunRepository, UnitOfWork
+          ^
+          |  implemented structurally by
+kit/data/sqlite.py        SqliteStore: every query; connect/tx/default_db
+kit/data/schema.sql       all DDL and the current_* views (user_version = 6)
+kit/data/seed.py          built-in schemas and the season-3 plan seed
+```
+
+**Rule: no SQL outside `kit/data`.**
+
+```sh
+grep -nE '\b(SELECT|INSERT|UPDATE|DELETE|CREATE TABLE|PRAGMA)\b' \
+  kit/tools/registry.py kit/domain/*.py    # must print nothing
+```
+
+Services depend on the Protocols, never on `sqlite3`; the CLI owns every
+help text and output string. `registry.py` re-exports the old names
+(`connect`, `tx`, `default_db`, `current_doc`, `film_row`, `doc_put_raw`,
+`pdoc_put_raw`, `validate`, `read_film`, `validate_doc`, `_doc_import`,
+`backup_db`) as thin wrappers over `kit/data` and `kit/domain`, so `mix.py`
+and `test_registry.py` keep working unchanged.
+
 ## 1. Documents: the data layer
 
 `.motion/registry.db` (project) or `~/.motion-educator/registry.db` holds:
@@ -19,15 +53,23 @@ documents (SQLite)  ->  engine (browser)  ->  renderer (Playwright/FFmpeg)
   `words` and `take`, with `current_documents` pointing at the newest;
 - `schemas` + `current_schemas` — one versioned JSON schema per kind,
   including `template` for `templates/<key>/template.json`;
-- portfolio tables (`projects`, `films`, `reviews`, `deliveries`, `runs`).
+- portfolio tables (`projects`, `films`, `reviews`, `deliveries`, `runs`);
+- the season plan (`plan_episodes`) and project-level data
+  (`project_documents` + `current_project_documents`).
 
-`kit/tools/registry.py` is the only writer. Every command runs in one
-transaction; document writes use `BEGIN IMMEDIATE` and `--expect-version` as
-an optimistic lock. `doc put` validates against the current schema before it
-writes. `kit/tools/store.mjs` is the JavaScript reader
+`SqliteStore` (`kit/data/sqlite.py`) is the only writer, reached through
+`kit/domain/services.py`. Every command runs in one transaction; document
+writes use `BEGIN IMMEDIATE` and `--expect-version` as an optimistic lock.
+`doc put` validates against the current schema before it writes.
+`kit/tools/store.mjs` is the JavaScript reader
 (`getDoc`/`getDocMeta`/`putDoc`/`validateDoc`); `mix.py` uses the same lookup.
 A film outside any project still falls back to its JSON file, which is what
 lets the smoke test and a freshly scaffolded film work before registration.
+
+Document bodies are stored zlib-compressed (`encoding = 'zlib'`); the sha256
+is over the plaintext body, so hashes, versions and `doc verify` stay stable.
+Readers decompress in `SqliteStore`, and `connect()` migrates a version-5
+database in place. See [registry.md](registry.md#storage-layout-and-compression).
 
 Compatibility exports are not sources: `doc export` writes one when an
 external tool needs a file, and delivery scripts call
@@ -160,6 +202,10 @@ A film outside a project may still keep them as its only store.
 | A segment input | `kit/tools/cache.mjs` (+ `test_cache.mjs`) |
 | The cut arithmetic | `kit/audio/timeline.mjs` (+ `test_timeline.mjs`) |
 | A document shape | `registry.py schema put KIND --file schema.json`, then `doc validate` |
+| A registry query | `SqliteStore` in `kit/data/sqlite.py` (or `schema.sql`); never in the CLI |
+| A registry rule | `kit/domain/services.py`, behind a port in `kit/domain/ports.py` |
+| A CLI output string | `kit/tools/registry.py` (the only place that prints) |
+| Storage encoding | `kit/data/sqlite.py` + `schema.sql` (+ a migration in `connect`) |
 | A helper the film calls | `kit/engine/motion.js` (keep it a facade) |
 | A template's look | `templates/<key>/template.json` + `look.css` + golden stills (`lookmatch.mjs`) |
 | A CLI flag | the tool's own usage comment and `cli.mjs` |
