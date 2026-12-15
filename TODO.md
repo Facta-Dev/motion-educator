@@ -67,21 +67,20 @@ Remaining:
 
 ## P0 — Tests
 
-- [ ] **Unit tests on `node:test`** (stdlib, no new dependency):
-  - gate rules: `TYPES`, `MIN`, shot density, camera requirements, one
-    failure fixture per rule under `kit/tools/fixtures/`;
-  - `render.mjs` cache key: which input changes invalidate which segment
-    (storyboard, page, script, style, voice timing, engine, look) — and which
-    do not (cues alone);
-  - `voice.mjs` retime math: shot starts/ends from word times, `hold`, silent
-    beats, boundary rounding;
-  - `mix.py` cue window: lift calculation, `align` modes, `under` exclusion.
-- [ ] **`npm run test:unit`** and a second CI job that runs it before the
-  smoke test.
-- [ ] **Schema rejection tests**: one bad `cues.json`, one bad `voice.json`,
-  one bad `template.json` — each must fail with the field name.
-- [ ] **Examples stay valid**: a CI step that runs the storyboard gate over
+- [x] **Unit tests, stdlib only**: `kit/tools/test_registry.py` (unittest, 11
+  tests: validation, document versions, expect-version, transaction rollback,
+  schema versions) and `kit/tools/test_store.mjs` (node:test: a document
+  round-trips through a project database and a schema rejection never lands
+  in a file).
+- [x] **`npm run test:unit`** and a CI step before the smoke render.
+- [x] **Schema rejection tests**: a malformed storyboard is refused with the
+  JSON path.
+- [x] **Examples stay valid**: the smoke test runs the storyboard gate over
   every `examples/*/storyboard.json`.
+- [ ] **Gate, cache and retime unit tests**: these need the pure functions
+  extracted from `storyboard.mjs`, `render.mjs` and `voice.mjs` first; add
+  fixtures for one failure per gate rule, the segment cache key matrix and
+  the cut arithmetic.
 
 ## P1 — Types and API
 

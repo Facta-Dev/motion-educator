@@ -56,10 +56,21 @@ export function putDoc(film, kind, body, { expect, note } = {}) {
   if (expect !== undefined) args.push("--expect-version", String(expect));
   if (note) args.push("--note", note);
   const result = call(args, raw, film);
+  if (result.status !== 0) {
+    const error = (result.stderr || "").trim();
+    // A schema or version rejection is a real error: never bless it into a file.
+    if (/does not match its schema|not valid JSON|is at version|expected/i.test(error)) {
+      throw new Error(error);
+    }
+    // No project owns the film yet (a scratch copy, the smoke test): file only.
+    const file = join(film, DOC_FILES[kind]);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, raw);
+    return { version: null, file: true };
+  }
   const file = join(film, DOC_FILES[kind]);
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, raw);
-  if (result.status !== 0) return { version: null, file: true };
   const version = Number((result.stdout.match(/\bv(\d+)/) ?? [])[1] ?? 0);
   return { version, file: false };
 }
