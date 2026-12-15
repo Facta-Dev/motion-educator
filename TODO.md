@@ -1,0 +1,129 @@
+# TODO — motion-educator improvements
+
+Working list for making the kit easier to change without changing what it
+renders. Order is priority: **P0** correctness and contracts, **P1**
+maintainability, **P2** developer experience, **P3** release hygiene.
+
+Ground rule: every item that touches the engine or a tool must leave the
+existing example films byte-comparable at the still level (`lookmatch.mjs`,
+`--stills`) and keep `npm test` green.
+
+## P0 — Contracts
+
+- [ ] **One schema per contract.** Add `kit/schema/storyboard.schema.json`,
+  `cues.schema.json`, `voice.schema.json` and `template.schema.json`.
+  `storyboard.mjs`, `voice.mjs`, `mix.py` and `look.js` validate against the
+  same files instead of each parsing JSON by hand.
+- [ ] **Fail at the gate, not at render.** A bad `cues.json` or `voice.json`
+  must fail before `picture.mp4` is touched, naming the file, the shot and the
+  field. Today `mix.py` reaches `json.loads` and fails later with a `KeyError`.
+- [ ] **Template validation.** `template.json` gets a schema (stage, palette,
+  type, caption, frame steps, finishing pass) and `check.mjs` validates it
+  before a film renders in that template.
+- [ ] **Document the contracts.** `references/contracts.md` with the three
+  field tables (storyboard shot fields, cues events/music/voice, voice
+  voice/words/take), cross-linked from `README.md` and `SKILL.md`.
+- [ ] **Single source for the numbers gate.** If a film declares `facts`,
+  `storyboard.mjs` should verify every on-screen number maps to a fact row
+  (this is manual in the series today).
+
+## P0 — Tests
+
+- [ ] **Unit tests on `node:test`** (stdlib, no new dependency):
+  - gate rules: `TYPES`, `MIN`, shot density, camera requirements, one
+    failure fixture per rule under `kit/tools/fixtures/`;
+  - `render.mjs` cache key: which input changes invalidate which segment
+    (storyboard, page, script, style, voice timing, engine, look) — and which
+    do not (cues alone);
+  - `voice.mjs` retime math: shot starts/ends from word times, `hold`, silent
+    beats, boundary rounding;
+  - `mix.py` cue window: lift calculation, `align` modes, `under` exclusion.
+- [ ] **`npm run test:unit`** and a second CI job that runs it before the
+  smoke test.
+- [ ] **Schema rejection tests**: one bad `cues.json`, one bad `voice.json`,
+  one bad `template.json` — each must fail with the field name.
+- [ ] **Examples stay valid**: a CI step that runs the storyboard gate over
+  every `examples/*/storyboard.json`.
+
+## P1 — Types and API
+
+- [ ] **JSDoc typedefs** for `Shot`, `Storyboard`, `CueSheet`, `VoicePlan`
+  and the `createFilm()` return value in `kit/engine/motion.js`; enable
+  `// @ts-check` on the engine modules or add `kit/types.d.ts`.
+- [ ] **Optional `tsc --noEmit`** in CI (no build, no emit): type-check the
+  `.mjs` with `checkJs` against the JSDoc.
+- [ ] **Document `createFilm()`** in `references/engine.md`: `scene`, `typeIn`,
+  `split`, `each`, `finish`, and the seekability rules (no wall clock, no
+  CSS animation, no rAF, state objects drawn in `each`).
+
+## P1 — Godfiles and cohesion
+
+- [ ] **Split `kit/engine/tissue3d.js` (2,371 lines)** by concern: topology and
+  geometry, materials, scale/LOD. Keep a thin `index.js`; verify with golden
+  stills and a lookmatch pass.
+- [ ] **Review `kit/engine/parts3d.js` (736)** for material-recipe extraction;
+  only if the split keeps call sites simpler.
+- [ ] **Keep `motion.js` a facade.** If scene helpers grow, extract groups
+  (text, counters, shapes) into `kit/engine/scene/*.js` rather than letting
+  the facade exceed ~600 lines.
+- [ ] **Shared CLI parsing.** The tools repeat argument parsing and `--help`
+  handling; extract `kit/tools/cli.mjs` without changing flags or output.
+
+## P1 — Series production (outside this repo)
+
+- [ ] The per-episode builders live in `motion-films/series-work/` (~13.3k
+  lines of Python, 57 scripts) and repeat `title`, `label`, `panel`, `card`,
+  `chip`, `line` helpers. Extract `series_lib.py` and move the episode data
+  to YAML/JSON, one generic builder. This is the largest modification cost at
+  series scale; link this TODO from that repo.
+- [ ] Keep the generated `storyboard.json`/`cues.json` as the contract between
+  Python and JS — do not let builders import kit internals.
+
+## P2 — Documentation
+
+- [ ] `docs/architecture.md`: layers (data / engine / pipeline / audio), the
+  single paused timeline, the 4-second segment cache, the file layout of a
+  film, and where each tool sits.
+- [ ] `README.md`: add "Repository layout" and "Modifying the kit" sections;
+  link this TODO.
+- [ ] `THIRD_PARTY_NOTICES.md`: BodyParts3D (anatomy data), reanimate (MIT),
+  three.js, GSAP, fontsource fonts, Okabe-Ito palette.
+- [ ] Document the fork relationship and upstream sync policy
+  (`origin` Facta-Dev, `upstream` zeative) in `README.md`.
+
+## P2 — Tooling and DX
+
+- [ ] `package.json`: add `version` (semver), `engines` (node >= 22), and the
+  `test:unit` script.
+- [ ] `doctor.mjs`: check FFmpeg version/codecs, Playwright Chromium, Python
+  `numpy`, and the font packages; print the exact fix command per failure.
+- [ ] `make.mjs --dry-run`: print the steps and the commands without running
+  them.
+- [ ] `render.mjs --cache-report`: say why each segment re-renders (which
+  input hash changed), instead of only reusing or rebuilding.
+- [ ] Consider content-addressed segment filenames (hash in the name) so a
+  stale segment cannot be reused after a partial render.
+
+## P2 — Quality gates
+
+- [ ] `check.mjs`: catch caption/pill overflow and clipped table cells by
+  measuring the rendered layout in Playwright at key shots, not only by eye.
+- [ ] `storyboard.mjs`: warn when a shot's `screen` text length exceeds the
+  frame budget (a cheap pre-render version of the overflow check).
+- [ ] Add a `--why` mode to the gate that prints the rule, the shot and the
+  measured value for every warning.
+
+## P3 — Release hygiene
+
+- [ ] Tag kit versions (`v1.x`) and keep a `CHANGELOG.md`; the kit is consumed
+  as a skill, so an install pin needs a version to pin to.
+- [ ] Decide the upstream policy: which local commits are intended for
+  `zeative/motion-educator` and which stay in the Facta-Dev fork.
+
+## Definition of done for P0
+
+- A malformed `cues.json` fails the storyboard gate with file/shot/field.
+- The same schema file is read by JS and Python (no second copy).
+- `npm run test:unit` covers gate, cache key, retime and cue window.
+- CI runs unit tests, schema rejection tests and the example gate before the
+  smoke render.
