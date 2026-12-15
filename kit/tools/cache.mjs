@@ -11,12 +11,14 @@ export function skipsFilmFile(name) {
 }
 
 // `files` is an ordered list of [name, content] pairs from the film, engine,
-// css and template folders. `storyboard` is { version, sha } from the registry,
-// or null when the film has no document (the file is then in `files`).
-export function sourceFingerprint({ files = [], storyboard = null, format, fps, segment = 4, raw = false }) {
+// css and template folders. `storyboard` and `voice` are { version, sha } from
+// the registry, or null when the film has no document (the file is then in
+// `files`). The voice cut changes when captions appear, so it is an input.
+export function sourceFingerprint({ files = [], storyboard = null, voice = null, format, fps, segment = 4, raw = false }) {
   const hash = createHash("sha256");
   for (const [name, content] of files) hash.update(name).update(content);
   if (storyboard) hash.update(`storyboard:${storyboard.version}:${storyboard.sha}`);
+  if (voice) hash.update(`voice:${voice.version}:${voice.sha}`);
   hash.update(`${format}@${fps}/${segment}${raw ? "raw" : ""}`);
   return hash.digest("hex");
 }

@@ -43,7 +43,7 @@ function step(title, cmd, cmdArgs) {
 step("storyboard", "node", [join(kit, "tools", "storyboard.mjs"), film]);
 if ((sb.shots ?? []).some((shot) => shot.voice)) step("narration", "node", [join(kit, "audio", "voice.mjs"), film]);
 step(draft ? "render (draft, 30 fps)" : "render", "node", [join(kit, "tools", "render.mjs"), film, ...(draft ? ["--fps", "30"] : []), ...only, ...jobs]);
-if (existsSync(join(film, "cues.json"))) {
+if (getDoc(film, "cues")) {
   step("mix", "python3", [join(kit, "audio", "mix.py"), film]);
   step("mix (music and voice only)", "python3", [join(kit, "audio", "mix.py"), film, "--no-sfx", "--out", join(film, "out", `${name}-music-only.mp4`)]);
 }

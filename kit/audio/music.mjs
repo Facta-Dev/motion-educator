@@ -20,7 +20,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { join, relative, resolve } from "node:path";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { getDoc } from "../tools/store.mjs";
+import { getDoc, putDoc } from "../tools/store.mjs";
 import { cli } from "../tools/cli.mjs";
 
 const { args, flag } = cli();
@@ -57,12 +57,11 @@ if (prompt) {
   }
   writeFileSync(join(dir, "bed.json"), `${JSON.stringify({ prompt, length_ms: length, film_duration: sb.duration, made: new Date().toISOString().slice(0, 10) }, null, 2)}\n`);
   // Point the cue sheet's music at it; the level and fades stay as they are.
-  const cuesFile = join(film, "cues.json");
-  const cues = existsSync(cuesFile) ? JSON.parse(readFileSync(cuesFile, "utf8")) : { music: {}, events: [] };
+  const cues = getDoc(film, "cues") ?? { music: {}, events: [] };
   // A composed bed sits under the film: at -22 LUFS unless the cue sheet already asks for something quieter.
   const lufs = Math.min(-22, cues.music?.lufs ?? -22);
   cues.music = { fade_out: 1.8, ...cues.music, lufs, file: relative(here, bed).split("\\").join("/"), start: 0 };
-  writeFileSync(cuesFile, `${JSON.stringify(cues, null, 2)}\n`);
+  putDoc(film, "cues", cues);
   console.log(`composed ${(length / 1000).toFixed(1)} s -> ${relative(process.cwd(), bed)}; cues.json now plays it`);
 }
 

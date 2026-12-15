@@ -1,7 +1,8 @@
 // Reads and writes a film's documents through the registry, with a file
 // fallback for films that do not belong to a project yet (the smoke test and
-// a freshly scaffolded film). The database is the source of truth; the file is
-// refreshed on every write as a compatibility export for external tools.
+// a freshly scaffolded film). The database is the source of truth: a
+// successful write does not refresh a file. `doc export` materialises one for
+// an external tool or a delivery.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -96,9 +97,6 @@ export function putDoc(film, kind, body, { expect, note } = {}) {
     writeFileSync(file, raw);
     return { version: null, file: true };
   }
-  const file = join(film, DOC_FILES[kind]);
-  mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, raw);
   const version = Number((result.stdout.match(/\bv(\d+)/) ?? [])[1] ?? 0);
   return { version, file: false };
 }

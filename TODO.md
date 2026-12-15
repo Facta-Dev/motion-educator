@@ -38,10 +38,16 @@ Remaining:
   file fallback for films outside a project.
 - [x] **Port `new.mjs`** to register and import the scaffolded film.
 - [x] `film add` + `doc put` create a film without any JSON on disk.
-- [ ] **Port the series builders** (`motion-films/series-work/build-eNN.py`)
-  to `doc put`; they are the last writers of `storyboard.json`/`cues.json`.
-- [ ] **Stop the dual write** in `store.putDoc` and remove the JSON exports
+- [x] **Port the series builders** (`motion-films/series-work/build-eNN.py`)
+  to `doc put`; all 19 storyboard builders and 20 cue builders now read and
+  write documents through `series-work/registry_doc.py`. Rehearsed on a copy of
+  the project database: every document validates; e19 matches exactly, and the
+  five pre-existing builder/series deltas are noted in that repo's README.
+- [x] **Stop the dual write** in `store.putDoc` and remove the JSON exports
   from film folders; keep `doc export` only for external tools and delivery.
+  `store.putDoc` writes the database only; the 190 JSON exports (five kinds
+  across 38 series films) are deleted, all documents validate and verify, and
+  delivery scripts export them on demand.
 - [x] `registry.py backup` (`VACUUM INTO`) before migrations and before
   committing the database.
 - [x] Commit `.motion/registry.db` to the project's private repository; on a

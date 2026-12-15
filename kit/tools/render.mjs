@@ -77,10 +77,16 @@ const TYPES = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/ja
 Object.assign(TYPES, { ".png": "image/png", ".jpg": "image/jpeg", ".woff2": "font/woff2", ".json": "application/json", ".mp3": "audio/mpeg" });
 const server = createServer((req, res) => {
   const pathname = decodeURIComponent(new URL(req.url, "http://x").pathname);
-  // The page asks for storyboard.json; answer from the registry so the file is not needed.
+  // The page asks for storyboard.json and voice/voice.json; answer from the registry so the files are not needed.
   if (pathname.endsWith("/storyboard.json")) {
     res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
     res.end(JSON.stringify(plan));
+    return;
+  }
+  if (pathname.endsWith("/voice/voice.json")) {
+    const voice = getDoc(film, "voice");
+    res.writeHead(voice ? 200 : 404, { "content-type": "application/json", "cache-control": "no-store" });
+    res.end(voice ? JSON.stringify(voice) : "");
     return;
   }
   const file = normalize(join(workspace, pathname));
@@ -238,7 +244,8 @@ if (has("--serve")) {
     if (plan.template) walk(join(workspace, "templates", plan.template), () => false);
     const doc = getDocMeta(film, "storyboard");
     if (!doc && existsSync(join(film, "storyboard.json"))) files.push(["storyboard.json", readFileSync(join(film, "storyboard.json"))]);
-    const source = sourceFingerprint({ files, storyboard: doc, format: `${W}x${H}`, fps, segment: SEGMENT, raw: has("--raw") });
+    const voiceDoc = getDocMeta(film, "voice");
+    const source = sourceFingerprint({ files, storyboard: doc, voice: voiceDoc, format: `${W}x${H}`, fps, segment: SEGMENT, raw: has("--raw") });
     const stamp = join(segDir, `source-${fps}.sha`);
     const unchanged = existsSync(stamp) && readFileSync(stamp, "utf8") === source;
     const wanted = [];

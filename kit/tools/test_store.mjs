@@ -4,7 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,6 +28,7 @@ test("store round-trips a document through the project database", () => {
   };
   assert.equal(putDoc(film, "storyboard", storyboard).version, 1);
   assert.equal(getDoc(film, "storyboard").title, "Demo");
+  assert.equal(existsSync(join(film, "storyboard.json")), false, "a database write must not refresh a JSON export");
   assert.equal(putDoc(film, "storyboard", { ...storyboard, title: "Demo 2" }).version, 2);
   assert.deepEqual(getDoc(film, "storyboard").title, "Demo 2");
 

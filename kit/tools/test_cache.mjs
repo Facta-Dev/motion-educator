@@ -10,6 +10,7 @@ const base = {
     ["film.css", Buffer.from("the style")],
   ],
   storyboard: { version: 3, sha: "abc123" },
+  voice: { version: 2, sha: "voice123" },
   format: "1920x1080",
   fps: 60,
   segment: 4,
@@ -40,6 +41,12 @@ test("a storyboard document version or hash invalidates the segment", () => {
 
 test("dropping the storyboard document changes the key (file fallback)", () => {
   assert.notEqual(fingerprint({ storyboard: null }), fingerprint());
+});
+
+test("a changed voice document invalidates the segment", () => {
+  assert.notEqual(fingerprint({ voice: { version: 3, sha: "voice123" } }), fingerprint());
+  assert.notEqual(fingerprint({ voice: { version: 2, sha: "voice456" } }), fingerprint());
+  assert.notEqual(fingerprint({ voice: null }), fingerprint());
 });
 
 test("format, fps, segment length and raw all invalidate", () => {
