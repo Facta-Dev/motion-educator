@@ -428,7 +428,7 @@ def resolve_project(conn, film_path):
     film_path = str(Path(film_path).expanduser().resolve())
     rows = conn.execute("SELECT * FROM projects ORDER BY length(root) DESC").fetchall()
     for row in rows:
-        root = os.path.expanduser(row["root"]).rstrip(os.sep)
+        root = str(Path(os.path.expanduser(row["root"])).resolve()).rstrip(os.sep)
         if film_path == root or film_path.startswith(root + os.sep):
             return row
     return None

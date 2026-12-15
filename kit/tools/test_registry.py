@@ -111,6 +111,24 @@ class RegistryTest(unittest.TestCase):
             "SELECT version FROM schemas WHERE kind='storyboard' ORDER BY version")]
         self.assertEqual(versions, [1, 2])
 
+    def test_import_is_idempotent(self):
+        (self.film / "storyboard.json").write_text(json.dumps(self.storyboard()))
+        imported, changed = registry._doc_import(self.conn, self.film, self.row["id"])
+        self.assertEqual((imported, changed), (1, 1))
+        imported, changed = registry._doc_import(self.conn, self.film, self.row["id"])
+        self.assertEqual((imported, changed), (1, 0))
+
+    def test_export_and_verify(self):
+        registry.doc_put_raw(self.conn, self.row["id"], "storyboard", json.dumps(self.storyboard()))
+        args = argparse.Namespace(doc_cmd="export", film=str(self.film), project=None)
+        registry.cmd_doc(self.conn, args)
+        self.assertTrue((self.film / "storyboard.json").exists())
+        args.doc_cmd = "verify"
+        registry.cmd_doc(self.conn, args)
+        (self.film / "storyboard.json").write_text(json.dumps(self.storyboard("Other")))
+        with self.assertRaises(SystemExit):
+            registry.cmd_doc(self.conn, args)
+
 
 if __name__ == "__main__":
     unittest.main()
