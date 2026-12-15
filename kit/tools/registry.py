@@ -27,7 +27,9 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -100,7 +102,23 @@ CREATE TABLE IF NOT EXISTS runs (
   created_at TEXT NOT NULL,
   UNIQUE (film_id, stage, note)
 );
-PRAGMA user_version = 1;
+CREATE TABLE IF NOT EXISTS documents (
+  id INTEGER PRIMARY KEY,
+  film_id INTEGER NOT NULL REFERENCES films(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  body TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  note TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE (film_id, kind, version)
+);
+CREATE VIEW IF NOT EXISTS current_documents AS
+  SELECT d.* FROM documents d
+  JOIN (SELECT film_id, kind, max(version) AS version
+        FROM documents GROUP BY film_id, kind) m
+    ON m.film_id = d.film_id AND m.kind = d.kind AND m.version = d.version;
+PRAGMA user_version = 2;
 """
 
 
@@ -108,13 +126,43 @@ def now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def default_db():
+    env = os.environ.get("MOTION_REGISTRY_DB")
+    if env:
+        return env
+    here = Path.cwd()
+    for parent in (here, *here.parents):
+        candidate = parent / ".motion" / "registry.db"
+        if candidate.exists():
+            return str(candidate)
+    return os.path.expanduser("~/.motion-educator/registry.db")
+
+
 def connect(path):
     path = Path(os.path.expanduser(path))
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path)
+    conn = sqlite3.connect(path, isolation_level=None)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA synchronous=NORMAL")
     conn.executescript(SCHEMA)
     return conn
+
+
+@contextmanager
+def tx(conn, immediate=False):
+    """One transaction per command; nested calls join the open one."""
+    if conn.in_transaction:
+        yield
+        return
+    conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+    try:
+        yield
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
 
 
 def sha16(path):
@@ -226,7 +274,6 @@ def cmd_project_add(conn, args):
              repo_url=excluded.repo_url, upstream_url=excluded.upstream_url, updated_at=excluded.updated_at""",
         (args.slug, args.title or args.slug, root, args.repo, args.upstream, t, t),
     )
-    conn.commit()
     print(f"project {args.slug} -> {root}")
 
 
@@ -268,7 +315,6 @@ def cmd_film_sync(conn, args):
          args.kit, args.as_of, data["storyboard_hash"], t,
          STATUS_RANK[status], STATUS_RANK[existing["status"]] if existing else -1),
     )
-    conn.commit()
     print(f"film {data['slug']} [{status}] {data['duration_s']}s stt={data['stt_agreement']} wpm={data['wpm']}")
 
 
@@ -288,7 +334,6 @@ def cmd_review_add(conn, args):
     )
     if args.verdict == "SHIP":
         conn.execute("UPDATE films SET status='shipped', updated_at=? WHERE id=?", (now(), row["id"]))
-    conn.commit()
     print(f"review {row['slug']} r{args.round} {args.verdict}")
 
 
@@ -303,7 +348,6 @@ def cmd_deliver(conn, args):
     )
     if STATUS_RANK.get(row["status"], 0) < STATUS_RANK["delivered"]:
         conn.execute("UPDATE films SET status='delivered', updated_at=? WHERE id=?", (now(), row["id"]))
-    conn.commit()
     print(f"delivery {row['slug']} -> {args.destination}")
 
 
@@ -316,7 +360,6 @@ def cmd_run(conn, args):
            ON CONFLICT(film_id, stage, note) DO UPDATE SET status=excluded.status""",
         (row["id"], args.stage, args.status, args.note, now()),
     )
-    conn.commit()
     print(f"run {row['slug']} {args.stage} {args.status}")
 
 
@@ -361,7 +404,6 @@ def cmd_import_deliveries(conn, args):
         if STATUS_RANK.get(r["status"], 0) < STATUS_RANK["delivered"]:
             conn.execute("UPDATE films SET status='delivered', updated_at=? WHERE id=?", (now(), r["id"]))
         n += 1
-    conn.commit()
     print(f"deliveries: {n} of {len(rows)} films matched under {root}")
 
 
@@ -376,6 +418,9 @@ def cmd_import_series(conn, args):
             ns = argparse.Namespace(film=str(film), project=args.slug, episode=None, language=None,
                                     kit=None, as_of=None)
             cmd_film_sync(conn, ns)
+            _, _, frow = film_row(conn, film, args.slug)
+            if frow:
+                _doc_import(conn, film, frow["id"])
     pairs = sorted((root / "series-work" / "pairs").glob("*.json"))
     for pair_path in pairs:
         try:
@@ -403,8 +448,173 @@ def cmd_import_series(conn, args):
             if pair.get("kit"):
                 conn.execute("UPDATE films SET kit_version=?, as_of=? WHERE id=?",
                              (pair.get("kit"), pair.get("asOf"), row["id"]))
-    conn.commit()
     print(f"import: {len(films)} film folders, {len(pairs)} pair files")
+
+
+DOCS = {
+    "storyboard": "storyboard.json",
+    "cues": "cues.json",
+    "voice": "voice/voice.json",
+    "words": "voice/words.json",
+    "take": "voice/take.json",
+}
+
+
+def current_doc(conn, film_id, kind):
+    return conn.execute(
+        "SELECT * FROM current_documents WHERE film_id=? AND kind=?", (film_id, kind)
+    ).fetchone()
+
+
+def doc_put_raw(conn, film_id, kind, raw, note=None, expect=None):
+    """Append one immutable version; the current view points at the newest."""
+    try:
+        json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"registry: {kind} is not valid JSON: {exc}")
+    sha = hashlib.sha256(raw.encode()).hexdigest()[:16]
+    with tx(conn, immediate=True):
+        cur = current_doc(conn, film_id, kind)
+        if expect is not None and (cur["version"] if cur else 0) != expect:
+            raise SystemExit(
+                f"registry: {kind} is at version {cur['version'] if cur else 0}, expected {expect}")
+        if cur and cur["sha256"] == sha:
+            return cur["version"], False
+        version = (cur["version"] + 1) if cur else 1
+        conn.execute(
+            """INSERT INTO documents (film_id, kind, version, body, sha256, note, created_at)
+               VALUES (?,?,?,?,?,?,?)""",
+            (film_id, kind, version, raw, sha, note, now()),
+        )
+    return version, True
+
+
+def _doc_import(conn, film_path, film_id):
+    imported = changed = 0
+    for kind, rel in DOCS.items():
+        path = Path(film_path) / rel
+        if not path.exists():
+            continue
+        _, new = doc_put_raw(conn, film_id, kind, path.read_text(), note="imported from file")
+        imported += 1
+        changed += 1 if new else 0
+    return imported, changed
+
+
+def cmd_doc(conn, args):
+    film_path, prow, row = film_row(conn, args.film, args.project)
+    if args.doc_cmd == "list":
+        if not row:
+            raise SystemExit("registry: sync the film first")
+        for r in conn.execute(
+                "SELECT kind, version, sha256, created_at FROM current_documents WHERE film_id=? ORDER BY kind",
+                (row["id"],)):
+            print(f"{r['kind']:<12} v{r['version']:<3} {r['sha256']}  {r['created_at']}")
+        return
+    if args.doc_cmd == "import":
+        if not row:
+            raise SystemExit("registry: sync the film first")
+        imported, changed = _doc_import(conn, film_path, row["id"])
+        print(f"imported {imported} documents ({changed} new versions) for {row['slug']}")
+        return
+    if args.doc_cmd == "get":
+        if not row:
+            raise SystemExit("registry: sync the film first")
+        cur = current_doc(conn, row["id"], args.kind)
+        if not cur:
+            raise SystemExit(f"registry: no {args.kind} for {row['slug']}")
+        sys.stdout.write(cur["body"])
+        return
+    if args.doc_cmd == "put":
+        if not row:
+            raise SystemExit("registry: sync the film first")
+        if args.file:
+            raw = Path(args.file).expanduser().read_text()
+        else:
+            raw = sys.stdin.read()
+        version, changed = doc_put_raw(conn, row["id"], args.kind, raw,
+                                       note=args.note, expect=args.expect_version)
+        print(f"{row['slug']} {args.kind} v{version}{'' if changed else ' (unchanged)'}")
+        return
+    if args.doc_cmd == "export":
+        if not row:
+            raise SystemExit("registry: sync the film first")
+        n = 0
+        for kind, rel in DOCS.items():
+            cur = current_doc(conn, row["id"], kind)
+            if not cur:
+                continue
+            dest = film_path / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(cur["body"])
+            n += 1
+        print(f"exported {n} documents into {film_path}")
+        return
+    if args.doc_cmd == "verify":
+        if not row:
+            raise SystemExit("registry: sync the film first")
+        drift = 0
+        for kind, rel in DOCS.items():
+            cur = current_doc(conn, row["id"], kind)
+            path = film_path / rel
+            if not cur:
+                continue
+            if not path.exists():
+                print(f"{kind:<12} MISSING FILE  {rel}")
+                drift += 1
+                continue
+            file_sha = sha16(path)
+            mark = "ok" if file_sha == cur["sha256"] else "DRIFT"
+            if mark != "ok":
+                drift += 1
+            print(f"{kind:<12} {mark:<5} v{cur['version']} file={file_sha} db={cur['sha256']}")
+        if drift:
+            raise SystemExit(f"registry: {drift} document(s) drifted from the database")
+        return
+
+
+def cmd_setup(conn, args):
+    root = Path(args.root).expanduser().resolve()
+    for sub in ("films", "series-work"):
+        (root / sub).mkdir(parents=True, exist_ok=True)
+    t = now()
+    conn.execute(
+        """INSERT INTO projects (slug, title, root, repo_url, created_at, updated_at)
+           VALUES (?,?,?,?,?,?)
+           ON CONFLICT(slug) DO UPDATE SET title=excluded.title, root=excluded.root,
+             repo_url=excluded.repo_url, updated_at=excluded.updated_at""",
+        (args.slug, args.title or args.slug, str(root), args.repo_url, t, t),
+    )
+    if not (root / ".git").exists():
+        subprocess.run(["git", "init", "-b", "main", str(root)], check=True, capture_output=True)
+        ignore = root / ".gitignore"
+        if not ignore.exists():
+            ignore.write_text("node_modules/\nout/\n*.mp4\n*.wav\nverification/\n"
+                              ".motion/*.db-wal\n.motion/*.db-shm\n.DS_Store\n")
+    if args.create_repo:
+        if not args.github:
+            raise SystemExit("registry: --create-repo needs --github ORG/NAME")
+        auth = subprocess.run(["gh", "auth", "status"], capture_output=True)
+        if auth.returncode:
+            raise SystemExit("registry: gh is not authenticated; run `gh auth login` first")
+        exists = subprocess.run(["gh", "repo", "view", args.github], capture_output=True)
+        if exists.returncode:
+            subprocess.run(["gh", "repo", "create", args.github, "--private",
+                            "--description", f"Motion work for {args.slug}"], check=True)
+        remotes = subprocess.run(["git", "-C", str(root), "remote"], capture_output=True, text=True).stdout.split()
+        if "origin" not in remotes:
+            subprocess.run(["git", "-C", str(root), "remote", "add", "origin",
+                            f"https://github.com/{args.github}.git"], check=True)
+        name = subprocess.run(["git", "config", "user.name"], capture_output=True, text=True).stdout.strip() or "motion-educator"
+        email = subprocess.run(["git", "config", "user.email"], capture_output=True, text=True).stdout.strip() or "motion@localhost"
+        subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+        dirty = subprocess.run(["git", "-C", str(root), "status", "--porcelain"],
+                               capture_output=True, text=True).stdout.strip()
+        if dirty:
+            subprocess.run(["git", "-C", str(root), "-c", f"user.name={name}", "-c", f"user.email={email}",
+                            "commit", "-m", "chore: start the motion work"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(root), "push", "-u", "origin", "main"], check=True)
+    print(f"setup {args.slug} at {root}" + (f" -> {args.github}" if args.create_repo else ""))
 
 
 def self_test():
@@ -414,7 +624,6 @@ def self_test():
         conn = connect(db)
         conn.execute("INSERT INTO projects (slug,title,root,created_at,updated_at) VALUES ('demo','Demo',?,?,?)",
                      (tmp, now(), now()))
-        conn.commit()
         film = Path(tmp) / "films" / "series-e07-en"
         (film / "voice").mkdir(parents=True)
         (film / "out").mkdir(parents=True)
@@ -446,12 +655,28 @@ def self_test():
         cmd_deliver(conn, argparse.Namespace(film=str(film), project="demo",
                                              destination=str(Path(tmp) / "dropbox"), note=None))
         assert conn.execute("SELECT count(*) FROM deliveries").fetchone()[0] == 1
+
+        imported, changed = _doc_import(conn, film, row["id"])
+        assert (imported, changed) == (3, 3), (imported, changed)
+        story_v1 = current_doc(conn, row["id"], "storyboard")
+        assert story_v1["version"] == 1
+        v2, new = doc_put_raw(conn, row["id"], "storyboard",
+                              json.dumps({"title": "Demo v2", "duration": 12.0, "fps": 60,
+                                          "shots": [{"id": "s01"}]}), expect=1)
+        assert (v2, new) == (2, True)
+        assert json.loads(current_doc(conn, row["id"], "storyboard")["body"])["title"] == "Demo v2"
+        try:
+            doc_put_raw(conn, row["id"], "storyboard", "{}", expect=1)
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError("stale expect-version must fail")
         print("registry: self-test OK")
 
 
 def build_parser():
     p = argparse.ArgumentParser(prog="registry.py", description=__doc__.split("\n")[0])
-    p.add_argument("--db", default=DEFAULT_DB)
+    p.add_argument("--db", default=None, help="database path (default: project .motion or ~/.motion-educator)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("init")
@@ -512,6 +737,30 @@ def build_parser():
     impd.add_argument("slug")
     impd.add_argument("--root", required=True)
 
+    doc = sub.add_parser("doc")
+    dsub = doc.add_subparsers(dest="doc_cmd", required=True)
+    for name in ("get", "list", "import", "export", "verify"):
+        dp = dsub.add_parser(name)
+        dp.add_argument("film")
+        dp.add_argument("--project")
+        if name == "get":
+            dp.add_argument("kind", choices=sorted(DOCS))
+    dp = dsub.add_parser("put")
+    dp.add_argument("film")
+    dp.add_argument("kind", choices=sorted(DOCS))
+    dp.add_argument("--project")
+    dp.add_argument("--file")
+    dp.add_argument("--expect-version", type=int)
+    dp.add_argument("--note")
+
+    setup = sub.add_parser("setup")
+    setup.add_argument("slug")
+    setup.add_argument("--root", required=True)
+    setup.add_argument("--title")
+    setup.add_argument("--repo-url")
+    setup.add_argument("--github", help="ORG/NAME of the private repository to create")
+    setup.add_argument("--create-repo", action="store_true")
+
     sub.add_parser("self-test")
     return p
 
@@ -521,8 +770,10 @@ def main():
     if args.cmd == "self-test":
         self_test()
         return
-    conn = connect(args.db)
-    {
+    if args.cmd == "setup" and not args.db and not os.environ.get("MOTION_REGISTRY_DB"):
+        args.db = str(Path(args.root).expanduser().resolve() / ".motion" / "registry.db")
+    conn = connect(args.db or default_db())
+    handler = {
         "init": cmd_init,
         "project": lambda c, a: cmd_project_add(c, a) if a.project_cmd == "add" else cmd_project_list(c, a),
         "film": cmd_film_sync,
@@ -532,7 +783,11 @@ def main():
         "status": cmd_status,
         "import-series": cmd_import_series,
         "import-deliveries": cmd_import_deliveries,
-    }[args.cmd](conn, args)
+        "doc": cmd_doc,
+        "setup": cmd_setup,
+    }[args.cmd]
+    with tx(conn):
+        handler(conn, args)
 
 
 if __name__ == "__main__":

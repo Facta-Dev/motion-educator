@@ -7,12 +7,67 @@ delivered, and the state each pipeline run left behind.
 
 ## Where it lives
 
-- Default: `~/.motion-educator/registry.db`
+- A project-local database: `<project>/.motion/registry.db`. Commands resolve
+  it by walking up from the current directory, so running the kit from the
+  project root uses the project's own store. This is the one to commit to the
+  project's private repository.
+- Global fallback: `~/.motion-educator/registry.db`.
 - Override per command with `--db PATH`, or globally with `MOTION_REGISTRY_DB`.
 
-The database is local and is not committed. It uses only the Python standard
-library (`sqlite3`), so `python3 kit/tools/registry.py` works on any machine
-with the kit.
+The database is SQLite (WAL); it uses only the Python standard library.
+
+## Documents: the database is the source of truth
+
+The per-film JSON contracts are stored as versioned documents, not as separate
+files:
+
+| kind | file it replaces |
+|---|---|
+| `storyboard` | `storyboard.json` |
+| `cues` | `cues.json` |
+| `voice` | `voice/voice.json` |
+| `words` | `voice/words.json` |
+| `take` | `voice/take.json` |
+
+`documents` is append-only: every write adds a version, and the
+`current_documents` view points at the newest. `doc put --expect-version N`
+fails if another writer moved the document, which is the optimistic lock for
+parallel work.
+
+Every command runs inside one transaction (`BEGIN`/`COMMIT`, `BEGIN IMMEDIATE`
+for document writes); nested calls join the open transaction. A failed import
+or a stale version rolls back whole, leaving no half-written state.
+
+File copies are **exports**, not sources. `doc export` regenerates them for
+tools that have not been ported yet; `doc verify` compares each file's hash
+with the database and fails on drift. The migration off the files is tracked
+in `TODO.md` (P0).
+
+```sh
+python3 kit/tools/registry.py doc list  FILM
+python3 kit/tools/registry.py doc get   FILM storyboard
+python3 kit/tools/registry.py doc put   FILM storyboard --file storyboard.json --expect-version 3
+python3 kit/tools/registry.py doc import FILM
+python3 kit/tools/registry.py doc export FILM
+python3 kit/tools/registry.py doc verify FILM
+```
+
+## Setup and the private repository
+
+`setup` creates the workspace and, with `--create-repo`, its private GitHub
+repository — the same shape as the production repository this kit was built
+for:
+
+```sh
+python3 kit/tools/registry.py setup mi-proyecto --root ~/motion-work \
+  --title "Mi proyecto" --github mi-org/mi-motion-work --create-repo
+```
+
+It creates `films/`, `series-work/` and `.motion/` (the local database),
+initializes git when the root is not a repository, writes a `.gitignore`
+(`out/`, media, WAL files), and — only with `--create-repo` and an
+authenticated `gh` — creates the **private** repository, adds `origin` and
+pushes `main`. Without `--create-repo` it never touches GitHub.
 
 ## Multiple projects
 

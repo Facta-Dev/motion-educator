@@ -8,6 +8,42 @@ Ground rule: every item that touches the engine or a tool must leave the
 existing example films byte-comparable at the still level (`lookmatch.mjs`,
 `--stills`) and keep `npm test` green.
 
+## P0 — Registry: database as the source of truth
+
+Done:
+
+- [x] SQLite registry (`kit/tools/registry.py`): projects, films, reviews,
+  deliveries, runs.
+- [x] Versioned `documents` table for `storyboard`, `cues`, `voice`, `words`
+  and `take`, with an append-only history and `current_documents` view.
+- [x] Transactions on every command (`BEGIN`, `BEGIN IMMEDIATE` for document
+  writes, nested calls join) and optimistic locking via `--expect-version`.
+- [x] `doc get/put/list/import/export/verify`; the 38 series films imported
+  (190 documents) and verified hash-for-hash.
+- [x] `setup` creates the workspace, the local `.motion/registry.db` and,
+  with `--create-repo`, the private GitHub repository.
+
+Remaining:
+
+- [ ] **Port `storyboard.mjs`** to read the storyboard with `doc get` (DB
+  first); stop requiring `storyboard.json` to exist.
+- [ ] **Port `make.mjs`, `check.mjs` and `social.mjs`** to the same reader.
+- [ ] **Port `render.mjs`**: hash the storyboard document version instead of
+  the file, and serve `/storyboard.json` from the database to the page so the
+  browser never needs the file.
+- [ ] **Port `voice.mjs`**: read the storyboard, write `voice`, `words` and
+  `take` as documents, and make `--retime` a `doc put` on `storyboard`.
+- [ ] **Port `mix.py`** to read `cues` from the database.
+- [ ] **Port `new.mjs` and the scaffold** so a new film creates documents.
+- [ ] **Port the series builders** (`motion-films/series-work/build-eNN.py`)
+  to `doc put`; they are the last writers of `storyboard.json`/`cues.json`.
+- [ ] **Remove the JSON exports from film folders** once every reader is
+  ported; keep `doc export` only for external tools and delivery.
+- [ ] `registry.py backup` (`VACUUM INTO`) before migrations and before
+  committing the database.
+- [ ] Commit `.motion/registry.db` to the project's private repository; on a
+  fresh clone, `project add` re-registers the root path.
+
 ## P0 — Contracts
 
 - [ ] **One schema per contract.** Add `kit/schema/storyboard.schema.json`,
