@@ -49,19 +49,18 @@ Remaining:
 
 ## P0 — Contracts
 
-- [ ] **One schema per contract.** Add `kit/schema/storyboard.schema.json`,
-  `cues.schema.json`, `voice.schema.json` and `template.schema.json`.
-  `storyboard.mjs`, `voice.mjs`, `mix.py` and `look.js` validate against the
-  same files instead of each parsing JSON by hand.
-- [ ] **Fail at the gate, not at render.** A bad `cues.json` or `voice.json`
-  must fail before `picture.mp4` is touched, naming the file, the shot and the
-  field. Today `mix.py` reaches `json.loads` and fails later with a `KeyError`.
-- [ ] **Template validation.** `template.json` gets a schema (stage, palette,
-  type, caption, frame steps, finishing pass) and `check.mjs` validates it
-  before a film renders in that template.
-- [ ] **Document the contracts.** `references/contracts.md` with the three
-  field tables (storyboard shot fields, cues events/music/voice, voice
-  voice/words/take), cross-linked from `README.md` and `SKILL.md`.
+- [x] **One schema per contract, in SQLite.** The `schemas` table holds one
+  versioned body per kind (`storyboard`, `cues`, `voice`, `words`, `take`,
+  `template`) and `current_schemas` points at the newest. No schema file is
+  read at runtime; `schema put` adds a version.
+- [x] **Fail at the gate, not at render.** `doc put` validates against the
+  current schema before writing, naming the kind and the JSON path;
+  `doc validate` re-checks what is stored. The 190 series documents pass.
+- [ ] **Template validation at render time.** The `template` schema is in the
+  database; wire it into `render.mjs`/`check.mjs` for `templates/<key>/
+  template.json`, which is still a kit asset.
+- [x] **Document the contracts.** `docs/registry.md` covers the document
+  kinds, the schema table and the commands.
 - [ ] **Single source for the numbers gate.** If a film declares `facts`,
   `storyboard.mjs` should verify every on-screen number maps to a fact row
   (this is manual in the series today).

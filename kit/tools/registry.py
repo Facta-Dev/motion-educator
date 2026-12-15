@@ -36,6 +36,120 @@ from pathlib import Path
 DEFAULT_DB = os.environ.get("MOTION_REGISTRY_DB", os.path.expanduser("~/.motion-educator/registry.db"))
 STATUS_RANK = {"draft": 0, "built": 1, "checked": 2, "delivered": 3, "shipped": 4}
 
+SHOT_TYPES = ["type", "object3d", "diagram", "chart", "macro", "wide", "ui", "compare", "recap", "endcard"]
+BUILTIN_SCHEMAS = {
+    "storyboard": {
+        "type": "object",
+        "required": ["title", "shots"],
+        "properties": {
+            "title": {"type": "string"},
+            "duration": {"type": "number", "minimum": 0},
+            "fps": {"type": "integer", "minimum": 1},
+            "format": {"type": "string", "pattern": r"^\d+x\d+$"},
+            "language": {"type": "string"},
+            "template": {"type": "string"},
+            "shots": {
+                "type": "array", "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "required": ["id", "type", "start", "end"],
+                    "properties": {
+                        "id": {"type": "string"},
+                        "type": {"type": "string", "enum": SHOT_TYPES},
+                        "start": {"type": "number", "minimum": 0},
+                        "end": {"type": "number", "minimum": 0},
+                        "teaches": {"type": "string"},
+                        "screen": {"type": "string"},
+                        "motion": {"type": "string"},
+                        "transition": {"type": "string"},
+                        "sound": {"type": "string"},
+                        "check": {"type": "string"},
+                    },
+                },
+            },
+        },
+    },
+    "cues": {
+        "type": "object",
+        "required": ["events"],
+        "properties": {
+            "events": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["t", "file"],
+                    "properties": {
+                        "t": {"type": "number", "minimum": 0},
+                        "file": {"type": "string"},
+                        "db": {"type": "number"},
+                        "align": {"type": "string", "enum": ["peak", "end", "start"]},
+                    },
+                },
+            },
+            "music": {
+                "type": "object",
+                "required": ["file"],
+                "properties": {
+                    "file": {"type": "string"},
+                    "start": {"type": "number", "minimum": 0},
+                    "lufs": {"type": "number"},
+                },
+            },
+        },
+    },
+    "voice": {
+        "type": "object",
+        "required": ["version"],
+        "properties": {
+            "version": {"type": "integer", "minimum": 0},
+            "agreement": {"type": ["number", "null"]},
+            "take": {"type": "object"},
+            "lines": {"type": "object"},
+            "film": {"type": "object"},
+            "pieces": {"type": "array"},
+            "voice": {"type": ["object", "null"]},
+        },
+    },
+    "words": {
+        "type": "object",
+        "required": ["words"],
+        "properties": {
+            "words": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["text", "start", "end"],
+                    "properties": {
+                        "text": {"type": "string"},
+                        "start": {"type": "number"},
+                        "end": {"type": "number"},
+                    },
+                },
+            },
+        },
+    },
+    "take": {
+        "type": "object",
+        "required": ["sha", "model", "voice"],
+        "properties": {
+            "sha": {"type": "string"},
+            "model": {"type": "string"},
+            "voice": {"type": "string"},
+            "languageCode": {"type": "string"},
+        },
+    },
+    "template": {
+        "type": "object",
+        "required": ["key", "name", "version"],
+        "properties": {
+            "key": {"type": "string"},
+            "name": {"type": "string"},
+            "version": {"type": "integer", "minimum": 1},
+            "palette": {"type": "array"},
+        },
+    },
+}
+
 SCHEMA = """
 PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS projects (
@@ -118,12 +232,84 @@ CREATE VIEW IF NOT EXISTS current_documents AS
   JOIN (SELECT film_id, kind, max(version) AS version
         FROM documents GROUP BY film_id, kind) m
     ON m.film_id = d.film_id AND m.kind = d.kind AND m.version = d.version;
-PRAGMA user_version = 2;
+CREATE TABLE IF NOT EXISTS schemas (
+  id INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  body TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE (kind, version)
+);
+CREATE VIEW IF NOT EXISTS current_schemas AS
+  SELECT s.* FROM schemas s
+  JOIN (SELECT kind, max(version) AS version FROM schemas GROUP BY kind) m
+    ON m.kind = s.kind AND m.version = s.version;
+PRAGMA user_version = 3;
 """
 
 
 def now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def seed_schemas(conn):
+    for kind, schema in BUILTIN_SCHEMAS.items():
+        raw = json.dumps(schema, ensure_ascii=False, sort_keys=True)
+        sha = hashlib.sha256(raw.encode()).hexdigest()[:16]
+        conn.execute(
+            """INSERT INTO schemas (kind, version, body, sha256, created_at)
+               SELECT ?, 1, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM schemas WHERE kind=?)""",
+            (kind, raw, sha, now(), kind),
+        )
+
+
+def validate(value, schema, path="document"):
+    errors = []
+    expected = schema.get("type")
+    if expected:
+        names = expected if isinstance(expected, list) else [expected]
+        def is_type(name):
+            return {
+                "object": isinstance(value, dict), "array": isinstance(value, list),
+                "string": isinstance(value, str), "null": value is None,
+                "boolean": isinstance(value, bool),
+                "number": isinstance(value, (int, float)) and not isinstance(value, bool),
+                "integer": isinstance(value, int) and not isinstance(value, bool),
+            }[name]
+        if not any(is_type(name) for name in names):
+            return [f"{path}: expected {'/'.join(names)}, got {type(value).__name__}"]
+    if "enum" in schema and value not in schema["enum"]:
+        errors.append(f"{path}: must be one of {schema['enum']}")
+    if isinstance(value, dict):
+        for key in schema.get("required", []):
+            if key not in value:
+                errors.append(f"{path}.{key}: required")
+        for key, sub in schema.get("properties", {}).items():
+            if key in value:
+                errors.extend(validate(value[key], sub, f"{path}.{key}"))
+    if isinstance(value, list):
+        if len(value) < schema.get("minItems", 0):
+            errors.append(f"{path}: at least {schema['minItems']} item(s)")
+        item = schema.get("items")
+        if item:
+            for index, entry in enumerate(value):
+                errors.extend(validate(entry, item, f"{path}[{index}]"))
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if "minimum" in schema and value < schema["minimum"]:
+            errors.append(f"{path}: must be >= {schema['minimum']}")
+        if "maximum" in schema and value > schema["maximum"]:
+            errors.append(f"{path}: must be <= {schema['maximum']}")
+    if isinstance(value, str) and "pattern" in schema and not re.search(schema["pattern"], value):
+        errors.append(f"{path}: does not match {schema['pattern']}")
+    return errors
+
+
+def validate_doc(conn, kind, body):
+    row = conn.execute("SELECT body FROM current_schemas WHERE kind=?", (kind,)).fetchone()
+    if not row:
+        return []
+    return validate(body, json.loads(row["body"]), kind)
 
 
 def default_db():
@@ -147,6 +333,7 @@ def connect(path):
     conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.executescript(SCHEMA)
+    seed_schemas(conn)
     return conn
 
 
@@ -491,9 +678,12 @@ def current_doc(conn, film_id, kind):
 def doc_put_raw(conn, film_id, kind, raw, note=None, expect=None):
     """Append one immutable version; the current view points at the newest."""
     try:
-        json.loads(raw)
+        body = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise SystemExit(f"registry: {kind} is not valid JSON: {exc}")
+    errors = validate_doc(conn, kind, body)
+    if errors:
+        raise SystemExit(f"registry: {kind} does not match its schema: " + "; ".join(errors[:6]))
     sha = hashlib.sha256(raw.encode()).hexdigest()[:16]
     with tx(conn, immediate=True):
         cur = current_doc(conn, film_id, kind)
@@ -572,6 +762,21 @@ def cmd_doc(conn, args):
             n += 1
         print(f"exported {n} documents into {film_path}")
         return
+    if args.doc_cmd == "validate":
+        if not row:
+            raise SystemExit("registry: sync the film first")
+        bad = 0
+        for r in conn.execute("SELECT kind, body FROM current_documents WHERE film_id=? ORDER BY kind",
+                              (row["id"],)):
+            errors = validate_doc(conn, r["kind"], json.loads(r["body"]))
+            if errors:
+                bad += 1
+                print(f"{r['kind']:<12} INVALID  " + "; ".join(errors[:4]))
+            else:
+                print(f"{r['kind']:<12} ok")
+        if bad:
+            raise SystemExit(f"registry: {bad} document(s) do not match their schema")
+        return
     if args.doc_cmd == "verify":
         if not row:
             raise SystemExit("registry: sync the film first")
@@ -592,6 +797,32 @@ def cmd_doc(conn, args):
         if drift:
             raise SystemExit(f"registry: {drift} document(s) drifted from the database")
         return
+
+
+def cmd_schema(conn, args):
+    if args.schema_cmd == "list":
+        for r in conn.execute("SELECT kind, version, sha256, created_at FROM current_schemas ORDER BY kind"):
+            print(f"{r['kind']:<12} v{r['version']:<3} {r['sha256']}  {r['created_at']}")
+        return
+    if args.schema_cmd == "get":
+        row = conn.execute("SELECT body FROM current_schemas WHERE kind=?", (args.kind,)).fetchone()
+        if not row:
+            raise SystemExit(f"registry: no schema for '{args.kind}'")
+        sys.stdout.write(row["body"])
+        return
+    raw = Path(args.file).expanduser().read_text() if args.file else sys.stdin.read()
+    try:
+        body = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"registry: schema is not valid JSON: {exc}")
+    if not isinstance(body, dict) or "type" not in body:
+        raise SystemExit("registry: a schema must be a JSON object with a 'type'")
+    current = conn.execute("SELECT MAX(version) AS version FROM schemas WHERE kind=?", (args.kind,)).fetchone()
+    version = (current["version"] or 0) + 1
+    sha = hashlib.sha256(raw.encode()).hexdigest()[:16]
+    conn.execute("INSERT INTO schemas (kind, version, body, sha256, created_at) VALUES (?,?,?,?,?)",
+                 (args.kind, version, raw, sha, now()))
+    print(f"schema {args.kind} v{version} {sha}")
 
 
 def cmd_setup(conn, args):
@@ -650,11 +881,12 @@ def self_test():
         (film / "out").mkdir(parents=True)
         (film / "storyboard.json").write_text(json.dumps({
             "title": "Demo Film", "duration": 12.0, "fps": 60, "language": "en",
-            "shots": [{"id": "s01"}], "facts": [{"id": "f1"}]}))
+            "shots": [{"id": "s01", "type": "type", "start": 0, "end": 12}],
+            "facts": [{"id": "f1"}]}))
         (film / "voice" / "voice.json").write_text(json.dumps({
-            "agreement": 0.9, "take": {"duration": 10.0}}))
+            "version": 2, "agreement": 0.9, "take": {"duration": 10.0}}))
         (film / "voice" / "words.json").write_text(json.dumps({
-            "words": [{"text": "a", "type": "word"}] * 20}))
+            "words": [{"text": "a", "start": 0, "end": 0.1, "type": "word"}] * 20}))
         (film / "out" / "check.txt").write_text("picture: 1920x1080, 720 frames, 12.000 s at 60 fps\n")
         (film / "out" / "series-e07-en.mix.txt").write_text(
             "mix: -14.0 LUFS, range 2.0 LU, true peak -1.5 dBFS (3 effects)\n")
@@ -679,15 +911,25 @@ def self_test():
 
         imported, changed = _doc_import(conn, film, row["id"])
         assert (imported, changed) == (3, 3), (imported, changed)
+        assert conn.execute("SELECT count(*) FROM current_schemas").fetchone()[0] >= 5
         story_v1 = current_doc(conn, row["id"], "storyboard")
         assert story_v1["version"] == 1
         v2, new = doc_put_raw(conn, row["id"], "storyboard",
                               json.dumps({"title": "Demo v2", "duration": 12.0, "fps": 60,
-                                          "shots": [{"id": "s01"}]}), expect=1)
+                                          "shots": [{"id": "s01", "type": "type", "start": 0, "end": 12}]}), expect=1)
         assert (v2, new) == (2, True)
         assert json.loads(current_doc(conn, row["id"], "storyboard")["body"])["title"] == "Demo v2"
         try:
-            doc_put_raw(conn, row["id"], "storyboard", "{}", expect=1)
+            doc_put_raw(conn, row["id"], "storyboard", json.dumps({"title": "Broken", "shots": [{"id": "s01"}]}))
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError("schema must reject a shot without type/start/end")
+        try:
+            doc_put_raw(conn, row["id"], "storyboard",
+                        json.dumps({"title": "Demo v3", "duration": 12.0,
+                                    "shots": [{"id": "s01", "type": "type", "start": 0, "end": 12}]}),
+                        expect=1)
         except SystemExit:
             pass
         else:
@@ -766,7 +1008,7 @@ def build_parser():
 
     doc = sub.add_parser("doc")
     dsub = doc.add_subparsers(dest="doc_cmd", required=True)
-    for name in ("get", "list", "import", "export", "verify"):
+    for name in ("get", "list", "import", "export", "verify", "validate"):
         dp = dsub.add_parser(name)
         dp.add_argument("film")
         dp.add_argument("--project")
@@ -787,6 +1029,15 @@ def build_parser():
     setup.add_argument("--repo-url")
     setup.add_argument("--github", help="ORG/NAME of the private repository to create")
     setup.add_argument("--create-repo", action="store_true")
+
+    schema = sub.add_parser("schema")
+    ssub = schema.add_subparsers(dest="schema_cmd", required=True)
+    ssub.add_parser("list")
+    sg = ssub.add_parser("get")
+    sg.add_argument("kind")
+    sp = ssub.add_parser("put")
+    sp.add_argument("kind")
+    sp.add_argument("--file")
 
     sub.add_parser("self-test")
     return p
@@ -811,6 +1062,7 @@ def main():
         "import-series": cmd_import_series,
         "import-deliveries": cmd_import_deliveries,
         "doc": cmd_doc,
+        "schema": cmd_schema,
         "setup": cmd_setup,
     }[args.cmd]
     with tx(conn):

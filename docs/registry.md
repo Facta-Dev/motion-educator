@@ -34,6 +34,19 @@ files:
 fails if another writer moved the document, which is the optimistic lock for
 parallel work.
 
+The contracts themselves live in SQLite too: `schemas` holds one versioned
+body per kind (`storyboard`, `cues`, `voice`, `words`, `take`, `template`) and
+`current_schemas` points at the newest. `doc put` validates against the
+current schema before writing; `doc validate` re-checks the documents already
+stored; `schema put` adds a version, `schema get` prints it and `schema list`
+shows the set. No schema file is read at runtime.
+
+```sh
+python3 kit/tools/registry.py schema list
+python3 kit/tools/registry.py schema get storyboard
+python3 kit/tools/registry.py doc validate FILM
+```
+
 Every command runs inside one transaction (`BEGIN`/`COMMIT`, `BEGIN IMMEDIATE`
 for document writes); nested calls join the open transaction. A failed import
 or a stale version rolls back whole, leaving no half-written state.
