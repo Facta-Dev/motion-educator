@@ -1,0 +1,78 @@
+# The motion registry
+
+One SQLite database for every project that uses the kit. The kit stays
+per-film; the registry is the portfolio view: which projects exist, which
+films they built, what each independent review said, where the cut was
+delivered, and the state each pipeline run left behind.
+
+## Where it lives
+
+- Default: `~/.motion-educator/registry.db`
+- Override per command with `--db PATH`, or globally with `MOTION_REGISTRY_DB`.
+
+The database is local and is not committed. It uses only the Python standard
+library (`sqlite3`), so `python3 kit/tools/registry.py` works on any machine
+with the kit.
+
+## Multiple projects
+
+A project is a root directory that owns films. `film sync` resolves the film's
+project by longest root prefix; `--project SLUG` overrides it. Films from
+different repositories can live anywhere:
+
+```sh
+python3 kit/tools/registry.py project add el-contrato --root ~/motion-films \
+  --title "El Contrato — AI Coding Playbook series" \
+  --repo https://github.com/Facta-Dev/motion-films
+python3 kit/tools/registry.py project add otro-proyecto --root ~/work/otro
+```
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `init` | Create the schema (implicit on any other command). |
+| `project add SLUG --root PATH [--title --repo --upstream]` | Register or update a project root. |
+| `project list` | Projects with their film counts. |
+| `film sync FILM_DIR [--project --episode --language --kit --as-of]` | Upsert a film and read its metrics from `storyboard.json`, `voice/`, `out/check.txt` and `out/*.mix.txt`. Never renders. |
+| `review add FILM_DIR --round N --verdict SHIP\|FIX\|BLOCK [--summary --findings --reviewer]` | Record a verdict; `SHIP` sets the film status to `shipped`. |
+| `deliver FILM_DIR --destination PATH [--note]` | Record a delivery; sets `delivered` if the film was lower. |
+| `run FILM_DIR --stage S --status S [--note]` | Append a pipeline stage result. |
+| `status [--project SLUG] [--json]` | The portfolio table. |
+| `import-series SLUG --root MOTION_FILMS_ROOT` | Walk `films/series-*` and `series-work/pairs/*.json`; sync films and keep each pair's full JSON in `runs.state_json`. |
+| `import-deliveries SLUG --root SERIES_ROOT` | Match each film to `SERIES_ROOT/<lang>/NN-slug` and record the delivery. |
+| `self-test` | Build a temporary database and exercise sync/review/deliver. |
+
+## Pipeline hook
+
+`make.mjs` ends with a best-effort `registry.py film sync <film>`: a film that
+belongs to a registered project updates its row after every build; a film
+outside any project prints a warning and the build still succeeds.
+
+## Tables
+
+- `projects` — slug, title, root, repo URL, upstream URL.
+- `films` — one row per film folder: episode, language, status
+  (`draft` → `built` → `checked` → `delivered` → `shipped`), duration, frames,
+  fps, shots, facts, wpm, STT agreement, LUFS, true peak, effects, storyboard
+  hash, kit version and source commit.
+- `reviews` — round, verdict, summary, findings JSON, reviewer.
+- `deliveries` — destination path and timestamp.
+- `runs` — stage, status, note and the full state JSON (the pair files).
+
+Status only moves forward: a later `film sync` does not downgrade a
+`delivered` or `shipped` film.
+
+## Example queries
+
+```sh
+sqlite3 ~/.motion-educator/registry.db \
+  "SELECT episode, language, status, verdict FROM films f
+     LEFT JOIN (SELECT film_id, verdict FROM reviews ORDER BY round DESC) r ON r.film_id=f.id
+    ORDER BY episode, language;"
+```
+
+```sh
+sqlite3 ~/.motion-educator/registry.db \
+  "SELECT episode, language, wpm, stt_agreement FROM films WHERE wpm < 120;"
+```

@@ -11,7 +11,8 @@
     "render": "node kit/tools/render.mjs",
     "make": "node kit/tools/make.mjs",
     "check": "node kit/tools/check.mjs",
-    "test": "node kit/tools/test.mjs"
+    "test": "node kit/tools/test.mjs",
+    "registry": "python3 kit/tools/registry.py"
   },
   "dependencies": {
     "@fontsource-variable/dm-sans": "^5.3.0",

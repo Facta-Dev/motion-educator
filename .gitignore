@@ -5,3 +5,5 @@ kit/audio/lib
 *.log
 engines/
 __pycache__/
+.claude/costs.json
+.claude/.costs.json.lock

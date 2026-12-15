@@ -47,4 +47,6 @@ const finished = existsSync(join(film, "out", `${name}.mp4`)) ? join(film, "out"
 const share = join(film, "out", `${name}-share.mp4`);
 step("share copy", "ffmpeg", ["-y", "-loglevel", "error", "-i", finished, "-c:v", "libx264", "-preset", "medium", "-crf", "19", "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", share]);
 step("social pack", "node", [join(kit, "tools", "social.mjs"), film, ...link]);
+const registry = spawnSync("python3", [join(kit, "tools", "registry.py"), "film", "sync", film], { stdio: "inherit" });
+if (registry.status !== 0) console.warn("\nregistry: film not synced (add a project with kit/tools/registry.py project add)");
 console.log(`\ndone in ${((Date.now() - began) / 60000).toFixed(1)} min\n  master  ${finished}\n  share   ${share}\n  social  ${join(film, "social")}\n  sheets  ${join(film, "out", "sheets")}  <- look at every one`);

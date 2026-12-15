@@ -1,0 +1,539 @@
+#!/usr/bin/env python3
+"""The motion registry: one SQLite database for every project that uses the kit.
+
+The kit is per-film; the registry is per-portfolio. It records which projects
+use motion-educator, every film they built, the review verdicts, the deliveries
+and the pipeline runs, so a growing repository can be queried instead of
+re-read from a pile of pair JSON files.
+
+    python3 kit/tools/registry.py init
+    python3 kit/tools/registry.py project add el-contrato --root ~/motion-films --repo https://github.com/Facta-Dev/el-contrato
+    python3 kit/tools/registry.py film sync ~/motion-films/films/series-e19-en
+    python3 kit/tools/registry.py review add ~/motion-films/films/series-e19-en --round 4 --verdict SHIP
+    python3 kit/tools/registry.py deliver ~/motion-films/films/series-e19-en --destination "~/Dropbox/…/series/en/19-the-register"
+    python3 kit/tools/registry.py status --project el-contrato
+    python3 kit/tools/registry.py import-series el-contrato --root ~/motion-films
+
+The database lives at $MOTION_REGISTRY_DB or ~/.motion-educator/registry.db.
+`--db PATH` overrides it. Only the Python standard library is used.
+
+`film sync` reads what the pipeline already writes: storyboard.json,
+voice/voice.json, voice/words.json, out/check.txt and out/<film>.mix.txt. It
+never renders anything and it is safe to run after every step.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+DEFAULT_DB = os.environ.get("MOTION_REGISTRY_DB", os.path.expanduser("~/.motion-educator/registry.db"))
+STATUS_RANK = {"draft": 0, "built": 1, "checked": 2, "delivered": 3, "shipped": 4}
+
+SCHEMA = """
+PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS projects (
+  id INTEGER PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  title TEXT,
+  root TEXT NOT NULL,
+  repo_url TEXT,
+  upstream_url TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS films (
+  id INTEGER PRIMARY KEY,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  slug TEXT NOT NULL,
+  episode INTEGER,
+  language TEXT,
+  path TEXT NOT NULL,
+  title TEXT,
+  status TEXT NOT NULL DEFAULT 'draft',
+  duration_s REAL,
+  frames INTEGER,
+  fps INTEGER,
+  shots INTEGER,
+  facts INTEGER,
+  wpm REAL,
+  stt_agreement REAL,
+  lufs REAL,
+  true_peak REAL,
+  effects INTEGER,
+  kit_version TEXT,
+  as_of TEXT,
+  storyboard_hash TEXT,
+  updated_at TEXT NOT NULL,
+  UNIQUE (project_id, slug)
+);
+CREATE TABLE IF NOT EXISTS reviews (
+  id INTEGER PRIMARY KEY,
+  film_id INTEGER NOT NULL REFERENCES films(id) ON DELETE CASCADE,
+  round INTEGER NOT NULL,
+  verdict TEXT NOT NULL,
+  summary TEXT,
+  findings_json TEXT,
+  reviewer TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE (film_id, round, verdict)
+);
+CREATE TABLE IF NOT EXISTS deliveries (
+  id INTEGER PRIMARY KEY,
+  film_id INTEGER NOT NULL REFERENCES films(id) ON DELETE CASCADE,
+  destination TEXT NOT NULL,
+  note TEXT,
+  delivered_at TEXT NOT NULL,
+  UNIQUE (film_id, destination)
+);
+CREATE TABLE IF NOT EXISTS runs (
+  id INTEGER PRIMARY KEY,
+  film_id INTEGER NOT NULL REFERENCES films(id) ON DELETE CASCADE,
+  stage TEXT NOT NULL,
+  status TEXT,
+  note TEXT,
+  state_json TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE (film_id, stage, note)
+);
+PRAGMA user_version = 1;
+"""
+
+
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def connect(path):
+    path = Path(os.path.expanduser(path))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    return conn
+
+
+def sha16(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()[:16]
+
+
+def number(pattern, text, cast=float):
+    m = re.search(pattern, text or "")
+    return cast(m.group(1)) if m else None
+
+
+def read_film(film):
+    film = Path(film).expanduser().resolve()
+    sb_path = film / "storyboard.json"
+    if not sb_path.exists():
+        raise SystemExit(f"registry: no storyboard.json in {film}")
+    sb = json.loads(sb_path.read_text())
+    slug = film.name
+    m = re.match(r"(?:series-)?e(\d+)[-_](en|es)", slug)
+    episode = int(m.group(1)) if m else None
+    language = m.group(2) if m else sb.get("language")
+
+    voice = {}
+    vpath = film / "voice" / "voice.json"
+    if vpath.exists():
+        voice = json.loads(vpath.read_text())
+    words = 0
+    wpath = film / "voice" / "words.json"
+    if wpath.exists():
+        words = sum(1 for w in json.loads(wpath.read_text()).get("words", []) if w.get("type", "word") == "word")
+    take = voice.get("take") or {}
+    take_duration = take.get("duration") or voice.get("duration")
+    wpm = round(words / take_duration * 60, 1) if words and take_duration else None
+
+    check_txt = (film / "out" / "check.txt")
+    check = check_txt.read_text() if check_txt.exists() else ""
+    mix_txt = film / "out" / f"{slug}.mix.txt"
+    mix = mix_txt.read_text() if mix_txt.exists() else ""
+    master = film / "out" / f"{slug}.mp4"
+
+    frames = number(r"(\d+) frames", check, int)
+    fps = number(r"at (\d+) fps", check, int) or sb.get("fps")
+    lufs = number(r"([-\d.]+) LUFS", mix) or number(r"([-\d.]+) LUFS", check)
+    peak = number(r"true peak ([-\d.]+) dBFS", mix) or number(r"true peak ([-\d.]+) dBFS", check)
+    effects = number(r"\((\d+) effects", mix, int)
+
+    return {
+        "slug": slug,
+        "episode": episode,
+        "language": language,
+        "path": str(film),
+        "title": sb.get("title") or slug,
+        "duration_s": sb.get("duration") or voice.get("duration"),
+        "frames": frames,
+        "fps": int(fps) if fps else None,
+        "shots": len(sb.get("shots", [])),
+        "facts": len(sb.get("facts", [])),
+        "wpm": wpm,
+        "stt_agreement": voice.get("agreement"),
+        "lufs": lufs,
+        "true_peak": peak,
+        "effects": effects,
+        "storyboard_hash": sha16(sb_path),
+        "built": master.exists(),
+    }
+
+
+def resolve_project(conn, film_path):
+    film_path = str(Path(film_path).expanduser().resolve())
+    rows = conn.execute("SELECT * FROM projects ORDER BY length(root) DESC").fetchall()
+    for row in rows:
+        root = os.path.expanduser(row["root"]).rstrip(os.sep)
+        if film_path == root or film_path.startswith(root + os.sep):
+            return row
+    return None
+
+
+def film_row(conn, film_path, project=None):
+    film_path = Path(film_path).expanduser().resolve()
+    if project:
+        prow = conn.execute("SELECT * FROM projects WHERE slug = ?", (project,)).fetchone()
+        if not prow:
+            raise SystemExit(f"registry: unknown project '{project}'")
+    else:
+        prow = resolve_project(conn, film_path)
+        if not prow:
+            raise SystemExit(f"registry: no project owns {film_path}; add one with `project add` or pass --project")
+    row = conn.execute(
+        "SELECT * FROM films WHERE project_id = ? AND slug = ?", (prow["id"], film_path.name)
+    ).fetchone()
+    return film_path, prow, row
+
+
+def cmd_init(conn, args):
+    print(f"registry: {conn.execute('PRAGMA user_version').fetchone()[0]} schema at {args.db}")
+
+
+def cmd_project_add(conn, args):
+    root = str(Path(args.root).expanduser().resolve())
+    t = now()
+    conn.execute(
+        """INSERT INTO projects (slug, title, root, repo_url, upstream_url, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(slug) DO UPDATE SET title=excluded.title, root=excluded.root,
+             repo_url=excluded.repo_url, upstream_url=excluded.upstream_url, updated_at=excluded.updated_at""",
+        (args.slug, args.title or args.slug, root, args.repo, args.upstream, t, t),
+    )
+    conn.commit()
+    print(f"project {args.slug} -> {root}")
+
+
+def cmd_project_list(conn, args):
+    rows = conn.execute(
+        """SELECT p.*, count(f.id) AS films FROM projects p
+           LEFT JOIN films f ON f.project_id = p.id GROUP BY p.id ORDER BY p.slug"""
+    ).fetchall()
+    for r in rows:
+        print(f"{r['slug']:<24} {r['films']:>3} films  {r['root']}")
+
+
+def cmd_film_sync(conn, args):
+    data = read_film(args.film)
+    film_path, prow, existing = film_row(conn, args.film, args.project)
+    if args.episode is not None:
+        data["episode"] = args.episode
+    if args.language:
+        data["language"] = args.language
+    status = "built" if data.pop("built") else "draft"
+    if existing and STATUS_RANK.get(existing["status"], 0) > STATUS_RANK[status]:
+        status = existing["status"]
+    t = now()
+    conn.execute(
+        """INSERT INTO films (project_id, slug, episode, language, path, title, status, duration_s,
+             frames, fps, shots, facts, wpm, stt_agreement, lufs, true_peak, effects,
+             kit_version, as_of, storyboard_hash, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(project_id, slug) DO UPDATE SET
+             episode=excluded.episode, language=excluded.language, path=excluded.path,
+             title=excluded.title, status=CASE WHEN ? >= ? THEN excluded.status ELSE films.status END,
+             duration_s=excluded.duration_s, frames=excluded.frames, fps=excluded.fps,
+             shots=excluded.shots, facts=excluded.facts, wpm=excluded.wpm,
+             stt_agreement=excluded.stt_agreement, lufs=excluded.lufs, true_peak=excluded.true_peak,
+             effects=excluded.effects, storyboard_hash=excluded.storyboard_hash, updated_at=excluded.updated_at""",
+        (prow["id"], data["slug"], data["episode"], data["language"], data["path"], data["title"],
+         status, data["duration_s"], data["frames"], data["fps"], data["shots"], data["facts"],
+         data["wpm"], data["stt_agreement"], data["lufs"], data["true_peak"], data["effects"],
+         args.kit, args.as_of, data["storyboard_hash"], t,
+         STATUS_RANK[status], STATUS_RANK[existing["status"]] if existing else -1),
+    )
+    conn.commit()
+    print(f"film {data['slug']} [{status}] {data['duration_s']}s stt={data['stt_agreement']} wpm={data['wpm']}")
+
+
+def cmd_review_add(conn, args):
+    film_path, prow, row = film_row(conn, args.film, args.project)
+    if not row:
+        raise SystemExit("registry: sync the film before adding a review")
+    findings = None
+    if args.findings:
+        findings = Path(args.findings).expanduser().read_text()
+    conn.execute(
+        """INSERT INTO reviews (film_id, round, verdict, summary, findings_json, reviewer, created_at)
+           VALUES (?,?,?,?,?,?,?)
+           ON CONFLICT(film_id, round, verdict) DO UPDATE SET
+             summary=excluded.summary, findings_json=excluded.findings_json, reviewer=excluded.reviewer""",
+        (row["id"], args.round, args.verdict, args.summary, findings, args.reviewer, now()),
+    )
+    if args.verdict == "SHIP":
+        conn.execute("UPDATE films SET status='shipped', updated_at=? WHERE id=?", (now(), row["id"]))
+    conn.commit()
+    print(f"review {row['slug']} r{args.round} {args.verdict}")
+
+
+def cmd_deliver(conn, args):
+    film_path, prow, row = film_row(conn, args.film, args.project)
+    if not row:
+        raise SystemExit("registry: sync the film before recording a delivery")
+    conn.execute(
+        """INSERT INTO deliveries (film_id, destination, note, delivered_at) VALUES (?,?,?,?)
+           ON CONFLICT(film_id, destination) DO UPDATE SET note=excluded.note, delivered_at=excluded.delivered_at""",
+        (row["id"], args.destination, args.note, now()),
+    )
+    if STATUS_RANK.get(row["status"], 0) < STATUS_RANK["delivered"]:
+        conn.execute("UPDATE films SET status='delivered', updated_at=? WHERE id=?", (now(), row["id"]))
+    conn.commit()
+    print(f"delivery {row['slug']} -> {args.destination}")
+
+
+def cmd_run(conn, args):
+    film_path, prow, row = film_row(conn, args.film, args.project)
+    if not row:
+        raise SystemExit("registry: sync the film before recording a run")
+    conn.execute(
+        """INSERT INTO runs (film_id, stage, status, note, created_at) VALUES (?,?,?,?,?)
+           ON CONFLICT(film_id, stage, note) DO UPDATE SET status=excluded.status""",
+        (row["id"], args.stage, args.status, args.note, now()),
+    )
+    conn.commit()
+    print(f"run {row['slug']} {args.stage} {args.status}")
+
+
+def cmd_status(conn, args):
+    where, params = "", []
+    if args.project:
+        where, params = "WHERE p.slug = ?", [args.project]
+    rows = conn.execute(
+        f"""SELECT p.slug AS project, f.*,
+              (SELECT verdict FROM reviews r WHERE r.film_id=f.id ORDER BY round DESC, id DESC LIMIT 1) AS verdict,
+              (SELECT count(*) FROM deliveries d WHERE d.film_id=f.id) AS deliveries
+            FROM films f JOIN projects p ON p.id=f.project_id {where}
+            ORDER BY p.slug, f.episode, f.language""",
+        params,
+    ).fetchall()
+    if args.json:
+        print(json.dumps([dict(r) for r in rows], ensure_ascii=False, indent=1))
+        return
+    for r in rows:
+        print(f"{r['project']:<16} {r['slug']:<20} {r['status']:<9} {str(r['verdict'] or '—'):<6} "
+              f"{r['duration_s'] or '—':>7}s stt={r['stt_agreement'] or '—'} deliv={r['deliveries']}")
+
+
+def cmd_import_deliveries(conn, args):
+    root = Path(args.root).expanduser().resolve()
+    rows = conn.execute(
+        """SELECT f.* FROM films f JOIN projects p ON p.id=f.project_id
+           WHERE p.slug=? ORDER BY f.episode, f.language""", (args.slug,)).fetchall()
+    n = 0
+    for r in rows:
+        if r["episode"] is None or not r["language"]:
+            continue
+        folders = sorted((root / r["language"]).glob(f"{r['episode']:02d}-*"))
+        if not folders:
+            continue
+        dest = str(folders[0].resolve())
+        conn.execute(
+            """INSERT INTO deliveries (film_id, destination, note, delivered_at) VALUES (?,?,?,?)
+               ON CONFLICT(film_id, destination) DO UPDATE SET note=excluded.note, delivered_at=excluded.delivered_at""",
+            (r["id"], dest, "imported from the delivery root", now()),
+        )
+        if STATUS_RANK.get(r["status"], 0) < STATUS_RANK["delivered"]:
+            conn.execute("UPDATE films SET status='delivered', updated_at=? WHERE id=?", (now(), r["id"]))
+        n += 1
+    conn.commit()
+    print(f"deliveries: {n} of {len(rows)} films matched under {root}")
+
+
+def cmd_import_series(conn, args):
+    root = Path(args.root).expanduser().resolve()
+    prow = conn.execute("SELECT * FROM projects WHERE slug = ?", (args.slug,)).fetchone()
+    if not prow:
+        raise SystemExit(f"registry: add the project first: project add {args.slug} --root {root}")
+    films = sorted((root / "films").glob("series-*"))
+    for film in films:
+        if (film / "storyboard.json").exists():
+            ns = argparse.Namespace(film=str(film), project=args.slug, episode=None, language=None,
+                                    kit=None, as_of=None)
+            cmd_film_sync(conn, ns)
+    pairs = sorted((root / "series-work" / "pairs").glob("*.json"))
+    for pair_path in pairs:
+        try:
+            pair = json.loads(pair_path.read_text())
+        except Exception:
+            continue
+        for entry in pair.get("films", []):
+            film_path = root / "films" / entry.get("film", "")
+            if not (film_path / "storyboard.json").exists():
+                continue
+            film_path, _, row = film_row(conn, film_path, args.slug)
+            if not row:
+                continue
+            note = f"{pair.get('id', '?')} {pair.get('run', pair_path.stem)}"
+            conn.execute(
+                """INSERT INTO runs (film_id, stage, status, note, state_json, created_at)
+                   VALUES (?,?,?,?,?,?)
+                   ON CONFLICT(film_id, stage, note) DO UPDATE SET
+                     status=excluded.status, state_json=excluded.state_json""",
+                (row["id"], "pair", entry.get("status") or pair.get("status"), note,
+                 json.dumps(pair, ensure_ascii=False), now()),
+            )
+            if pair.get("status") == "delivered" and STATUS_RANK.get(row["status"], 0) < STATUS_RANK["delivered"]:
+                conn.execute("UPDATE films SET status='delivered', updated_at=? WHERE id=?", (now(), row["id"]))
+            if pair.get("kit"):
+                conn.execute("UPDATE films SET kit_version=?, as_of=? WHERE id=?",
+                             (pair.get("kit"), pair.get("asOf"), row["id"]))
+    conn.commit()
+    print(f"import: {len(films)} film folders, {len(pairs)} pair files")
+
+
+def self_test():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "registry.db")
+        conn = connect(db)
+        conn.execute("INSERT INTO projects (slug,title,root,created_at,updated_at) VALUES ('demo','Demo',?,?,?)",
+                     (tmp, now(), now()))
+        conn.commit()
+        film = Path(tmp) / "films" / "series-e07-en"
+        (film / "voice").mkdir(parents=True)
+        (film / "out").mkdir(parents=True)
+        (film / "storyboard.json").write_text(json.dumps({
+            "title": "Demo Film", "duration": 12.0, "fps": 60, "language": "en",
+            "shots": [{"id": "s01"}], "facts": [{"id": "f1"}]}))
+        (film / "voice" / "voice.json").write_text(json.dumps({
+            "agreement": 0.9, "take": {"duration": 10.0}}))
+        (film / "voice" / "words.json").write_text(json.dumps({
+            "words": [{"text": "a", "type": "word"}] * 20}))
+        (film / "out" / "check.txt").write_text("picture: 1920x1080, 720 frames, 12.000 s at 60 fps\n")
+        (film / "out" / "series-e07-en.mix.txt").write_text(
+            "mix: -14.0 LUFS, range 2.0 LU, true peak -1.5 dBFS (3 effects)\n")
+        (film / "out" / "series-e07-en.mp4").write_bytes(b"x")
+
+        ns = argparse.Namespace(film=str(film), project="demo", episode=None, language=None,
+                                kit="1.0", as_of="abc123")
+        cmd_film_sync(conn, ns)
+        row = conn.execute("SELECT * FROM films").fetchone()
+        assert row["episode"] == 7 and row["language"] == "en", row
+        assert row["frames"] == 720 and row["effects"] == 3, dict(row)
+        assert row["wpm"] == 120.0, row["wpm"]
+        assert row["status"] == "built", row["status"]
+
+        cmd_review_add(conn, argparse.Namespace(film=str(film), project="demo", round=1,
+                                                verdict="SHIP", summary="ok", findings=None, reviewer="test"))
+        assert conn.execute("SELECT status FROM films").fetchone()[0] == "shipped"
+
+        cmd_deliver(conn, argparse.Namespace(film=str(film), project="demo",
+                                             destination=str(Path(tmp) / "dropbox"), note=None))
+        assert conn.execute("SELECT count(*) FROM deliveries").fetchone()[0] == 1
+        print("registry: self-test OK")
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="registry.py", description=__doc__.split("\n")[0])
+    p.add_argument("--db", default=DEFAULT_DB)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("init")
+
+    pa = sub.add_parser("project")
+    pasub = pa.add_subparsers(dest="project_cmd", required=True)
+    add = pasub.add_parser("add")
+    add.add_argument("slug")
+    add.add_argument("--root", required=True)
+    add.add_argument("--title")
+    add.add_argument("--repo")
+    add.add_argument("--upstream")
+    pasub.add_parser("list")
+
+    f = sub.add_parser("film")
+    fsub = f.add_subparsers(dest="film_cmd", required=True)
+    sync = fsub.add_parser("sync")
+    sync.add_argument("film")
+    sync.add_argument("--project")
+    sync.add_argument("--episode", type=int)
+    sync.add_argument("--language", choices=["en", "es"])
+    sync.add_argument("--kit")
+    sync.add_argument("--as-of", dest="as_of")
+
+    r = sub.add_parser("review")
+    rsub = r.add_subparsers(dest="review_cmd", required=True)
+    ra = rsub.add_parser("add")
+    ra.add_argument("film")
+    ra.add_argument("--project")
+    ra.add_argument("--round", type=int, required=True)
+    ra.add_argument("--verdict", required=True, choices=["SHIP", "FIX", "BLOCK"])
+    ra.add_argument("--summary")
+    ra.add_argument("--findings")
+    ra.add_argument("--reviewer")
+
+    d = sub.add_parser("deliver")
+    d.add_argument("film")
+    d.add_argument("--project")
+    d.add_argument("--destination", required=True)
+    d.add_argument("--note")
+
+    run = sub.add_parser("run")
+    run.add_argument("film")
+    run.add_argument("--project")
+    run.add_argument("--stage", required=True)
+    run.add_argument("--status", required=True)
+    run.add_argument("--note", default="")
+
+    st = sub.add_parser("status")
+    st.add_argument("--project")
+    st.add_argument("--json", action="store_true")
+
+    imp = sub.add_parser("import-series")
+    imp.add_argument("slug")
+    imp.add_argument("--root", required=True)
+
+    impd = sub.add_parser("import-deliveries")
+    impd.add_argument("slug")
+    impd.add_argument("--root", required=True)
+
+    sub.add_parser("self-test")
+    return p
+
+
+def main():
+    args = build_parser().parse_args()
+    if args.cmd == "self-test":
+        self_test()
+        return
+    conn = connect(args.db)
+    {
+        "init": cmd_init,
+        "project": lambda c, a: cmd_project_add(c, a) if a.project_cmd == "add" else cmd_project_list(c, a),
+        "film": cmd_film_sync,
+        "review": cmd_review_add,
+        "deliver": cmd_deliver,
+        "run": cmd_run,
+        "status": cmd_status,
+        "import-series": cmd_import_series,
+        "import-deliveries": cmd_import_deliveries,
+    }[args.cmd](conn, args)
+
+
+if __name__ == "__main__":
+    main()
