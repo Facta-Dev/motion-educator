@@ -83,6 +83,10 @@ python3 kit/tools/registry.py setup mi-proyecto --root ~/motion-work \
   --title "Mi proyecto" --github mi-org/mi-motion-work --create-repo
 ```
 
+`connect()` also writes a `VACUUM INTO` copy before migrating a database written
+by an older schema, and `backup` does the same on demand — run it before
+committing the database.
+
 It creates `films/`, `series-work/` and `.motion/` (the local database),
 initializes git when the root is not a repository, writes a `.gitignore`
 (`out/`, media, WAL files), and — only with `--create-repo` and an
@@ -116,6 +120,7 @@ python3 kit/tools/registry.py project add otro-proyecto --root ~/work/otro
 | `status [--project SLUG] [--json]` | The portfolio table. |
 | `import-series SLUG --root MOTION_FILMS_ROOT` | Walk `films/series-*` and `series-work/pairs/*.json`; sync films and keep each pair's full JSON in `runs.state_json`. |
 | `import-deliveries SLUG --root SERIES_ROOT` | Match each film to `SERIES_ROOT/<lang>/NN-slug` and record the delivery. |
+| `backup [--to PATH]` | Write a consistent copy with `VACUUM INTO` (default: `registry.db.bak-TIMESTAMP` next to the database); refuses to overwrite. |
 | `self-test` | Build a temporary database and exercise sync/review/deliver. |
 
 ## Pipeline hook

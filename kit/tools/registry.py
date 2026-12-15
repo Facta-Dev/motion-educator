@@ -324,14 +324,38 @@ def default_db():
     return os.path.expanduser("~/.motion-educator/registry.db")
 
 
+def backup_db(conn, path, dest=None):
+    """One consistent copy (VACUUM INTO), before a migration or a commit."""
+    path = Path(path)
+    if str(path) == ":memory:":
+        return None
+    dest = Path(dest) if dest else Path(f"{path}.bak-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        raise SystemExit(f"registry: backup target already exists: {dest}")
+    conn.execute("VACUUM INTO ?", (str(dest),))
+    return dest
+
+
 def connect(path):
     path = Path(os.path.expanduser(path))
+    existed = path.exists()
+    version = 0
+    if existed:
+        probe = sqlite3.connect(path)
+        try:
+            version = probe.execute("PRAGMA user_version").fetchone()[0]
+        finally:
+            probe.close()
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA synchronous=NORMAL")
+    # A database written by an older schema is copied before it is migrated.
+    if existed and version < 3:
+        backup_db(conn, path)
     conn.executescript(SCHEMA)
     seed_schemas(conn)
     return conn
@@ -841,6 +865,15 @@ def cmd_schema(conn, args):
     print(f"schema {args.kind} v{version} {sha}")
 
 
+def cmd_backup(conn, args):
+    row = conn.execute("PRAGMA database_list").fetchone()
+    db_path = row["file"] if row else ""
+    if not db_path:
+        raise SystemExit("registry: an in-memory database has no file to back up")
+    dest = backup_db(conn, db_path, args.to)
+    print(f"backup {dest}")
+
+
 def cmd_setup(conn, args):
     root = Path(args.root).expanduser().resolve()
     for sub in ("films", "series-work"):
@@ -1058,6 +1091,9 @@ def build_parser():
     sv.add_argument("kind")
     sv.add_argument("--file", help="the document to validate (default: standard input)")
 
+    bk = sub.add_parser("backup")
+    bk.add_argument("--to", help="destination file (default: NEXT TO THE DB, registry.db.bak-TIMESTAMP)")
+
     sub.add_parser("self-test")
     return p
 
@@ -1083,9 +1119,14 @@ def main():
         "doc": cmd_doc,
         "schema": cmd_schema,
         "setup": cmd_setup,
+        "backup": cmd_backup,
     }[args.cmd]
-    with tx(conn):
+    if args.cmd == "backup":
+        # VACUUM INTO cannot run inside a transaction.
         handler(conn, args)
+    else:
+        with tx(conn):
+            handler(conn, args)
 
 
 if __name__ == "__main__":

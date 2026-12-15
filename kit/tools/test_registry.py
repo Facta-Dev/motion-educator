@@ -5,6 +5,7 @@ transactions and the schema store. Standard library only.
 """
 import argparse
 import json
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -117,6 +118,33 @@ class RegistryTest(unittest.TestCase):
         self.assertEqual((imported, changed), (1, 1))
         imported, changed = registry._doc_import(self.conn, self.film, self.row["id"])
         self.assertEqual((imported, changed), (1, 0))
+
+    def test_backup_makes_a_consistent_copy(self):
+        dest = self.root / "copy.db"
+        made = registry.backup_db(self.conn, self.root / "registry.db", dest)
+        self.assertEqual(made, dest)
+        copy = sqlite3.connect(dest)
+        try:
+            kinds = [r[0] for r in copy.execute("SELECT kind FROM current_schemas ORDER BY kind")]
+        finally:
+            copy.close()
+        self.assertIn("storyboard", kinds)
+        with self.assertRaises(SystemExit):
+            registry.backup_db(self.conn, self.root / "registry.db", dest)
+
+    def test_connect_backs_up_an_older_database_before_migrating(self):
+        legacy = self.root / "legacy.db"
+        old = sqlite3.connect(legacy)
+        old.execute("PRAGMA user_version=1")
+        old.close()
+        registry.connect(str(legacy)).close()
+        copies = list(self.root.glob("legacy.db.bak-*"))
+        self.assertEqual(len(copies), 1)
+        check = sqlite3.connect(copies[0])
+        try:
+            self.assertEqual(check.execute("PRAGMA user_version").fetchone()[0], 1)
+        finally:
+            check.close()
 
     def test_export_and_verify(self):
         registry.doc_put_raw(self.conn, self.row["id"], "storyboard", json.dumps(self.storyboard()))

@@ -42,7 +42,7 @@ Remaining:
   to `doc put`; they are the last writers of `storyboard.json`/`cues.json`.
 - [ ] **Stop the dual write** in `store.putDoc` and remove the JSON exports
   from film folders; keep `doc export` only for external tools and delivery.
-- [ ] `registry.py backup` (`VACUUM INTO`) before migrations and before
+- [x] `registry.py backup` (`VACUUM INTO`) before migrations and before
   committing the database.
 - [x] Commit `.motion/registry.db` to the project's private repository; on a
   fresh clone, `project add` re-registers the root path.
