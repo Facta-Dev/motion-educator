@@ -146,6 +146,25 @@ outside any project prints a warning and the build still succeeds.
   title, promise, target seconds and word budgets, beat map, sources, status
   (`planned` → `scripted` → `voiced` → `rendered` → `reviewed` → `delivered`)
   and batch. The plan is data, not a markdown file.
+- `project_documents` — versioned project-level data that used to live in
+  markdown/JSON files: the numbers sheet, per-episode fact sheets, pair
+  states, season plans, reuse/product inventories, queue and process notes,
+  and evidence artifacts. Same append-only/versioned shape as film documents.
+
+## Project documents
+
+```sh
+python3 kit/tools/registry.py pdoc import --project el-contrato --root ~/motion-films
+python3 kit/tools/registry.py pdoc list --project el-contrato
+python3 kit/tools/registry.py pdoc get numbers --project el-contrato
+python3 kit/tools/registry.py pdoc put numbers --file numbers.md --project el-contrato
+python3 kit/tools/registry.py pdoc export numbers --out numbers.md --project el-contrato
+```
+
+`pdoc import` captures the known data files under `series-work/` (numbers,
+`pairs/*-numbers.md`, `pairs/*.json`, season plans, `reuse.md`,
+`product-sources.md`, `pack_inventory.json`, process notes and evidence). The
+files become exports/history; the database is the source of truth.
 
 ## Season plans
 

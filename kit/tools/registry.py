@@ -266,7 +266,23 @@ CREATE TABLE IF NOT EXISTS plan_episodes (
   updated_at TEXT NOT NULL,
   UNIQUE (project_id, season, code)
 );
-PRAGMA user_version = 4;
+CREATE TABLE IF NOT EXISTS project_documents (
+  id INTEGER PRIMARY KEY,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  body TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  note TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE (project_id, kind, version)
+);
+CREATE VIEW IF NOT EXISTS current_project_documents AS
+  SELECT d.* FROM project_documents d
+  JOIN (SELECT project_id, kind, max(version) AS version
+        FROM project_documents GROUP BY project_id, kind) m
+    ON m.project_id = d.project_id AND m.kind = d.kind AND m.version = d.version;
+PRAGMA user_version = 5;
 """
 
 
@@ -1148,6 +1164,84 @@ def cmd_plan(conn, args):
     print(f"plan {season}/{code} saved")
 
 
+def current_pdoc(conn, project_id, kind):
+    return conn.execute(
+        "SELECT * FROM current_project_documents WHERE project_id=? AND kind=?",
+        (project_id, kind)).fetchone()
+
+
+def pdoc_put_raw(conn, project_id, kind, raw, note=None):
+    sha = hashlib.sha256(raw.encode()).hexdigest()[:16]
+    with tx(conn, immediate=True):
+        cur = current_pdoc(conn, project_id, kind)
+        if cur and cur["sha256"] == sha:
+            return cur["version"], False
+        version = (cur["version"] + 1) if cur else 1
+        conn.execute(
+            """INSERT INTO project_documents (project_id, kind, version, body, sha256, note, created_at)
+               VALUES (?,?,?,?,?,?,?)""",
+            (project_id, kind, version, raw, sha, note, now()))
+    return version, True
+
+
+def cmd_pdoc(conn, args):
+    prow = _plan_project(conn, args)
+    if args.pdoc_cmd == "list":
+        for r in conn.execute(
+                """SELECT kind, version, sha256, created_at FROM current_project_documents
+                   WHERE project_id=? ORDER BY kind""", (prow["id"],)):
+            print(f"{r['kind']:<28} v{r['version']:<3} {r['sha256']}  {r['created_at']}")
+        return
+    if args.pdoc_cmd == "get":
+        row = current_pdoc(conn, prow["id"], args.kind)
+        if not row:
+            raise SystemExit(f"registry: no project document '{args.kind}'")
+        sys.stdout.write(row["body"])
+        return
+    if args.pdoc_cmd == "put":
+        raw = Path(args.file).expanduser().read_text() if args.file else sys.stdin.read()
+        version, changed = pdoc_put_raw(conn, prow["id"], args.kind, raw, note=args.note)
+        print(f"{args.kind} v{version}{'' if changed else ' (unchanged)'}")
+        return
+    if args.pdoc_cmd == "export":
+        row = current_pdoc(conn, prow["id"], args.kind)
+        if not row:
+            raise SystemExit(f"registry: no project document '{args.kind}'")
+        out = Path(args.out).expanduser()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(row["body"])
+        print(f"{args.kind} -> {out}")
+        return
+    # import: capture the project's markdown/json data files as versioned documents
+    root = Path(args.root).expanduser().resolve()
+    files = {}
+
+    def add(path, kind):
+        if path.exists() and path.is_file():
+            files.setdefault(str(path), (kind, path))
+
+    add(root / "series-work" / "numbers.md", "numbers")
+    add(root / "series-work" / "state.json", "state")
+    add(root / "series-work" / "season-3" / "pack_inventory.json", "pack-inventory")
+    add(root / "series-work" / "e08-artifacts" / "openapi-rust.json", "artifact-e08-openapi")
+    for path in sorted((root / "series-work" / "pairs").glob("*-numbers.md")):
+        add(path, f"numbers-{path.stem}")
+    for path in sorted((root / "series-work" / "pairs").glob("*.json")):
+        add(path, f"pair-{path.stem}")
+    for path in sorted((root / "series-work" / "season-3").glob("*.md")):
+        add(path, f"season3-{path.stem}")
+    for path in sorted((root / "series-work").glob("*.md")):
+        add(path, f"note-{path.stem}")
+    for path in sorted((root / "series-work" / "e05-artifacts").glob("*.json")):
+        add(path, f"artifact-e05-{path.stem}")
+    imported = changed = 0
+    for _, (kind, path) in sorted(files.items()):
+        _, new = pdoc_put_raw(conn, prow["id"], kind, path.read_text(), note=str(path))
+        imported += 1
+        changed += 1 if new else 0
+    print(f"imported {imported} project document(s) ({changed} new version(s))")
+
+
 def self_test():
     import tempfile
     with tempfile.TemporaryDirectory() as tmp:
@@ -1196,6 +1290,10 @@ def self_test():
         cmd_plan(conn, argparse.Namespace(plan_cmd="status", project="demo",
                                           season="season-3", code="E20", status="in_progress"))
         assert conn.execute("SELECT status FROM plan_episodes WHERE code='E20'").fetchone()[0] == "in_progress"
+        project_id = conn.execute("SELECT id FROM projects WHERE slug='demo'").fetchone()["id"]
+        assert pdoc_put_raw(conn, project_id, "numbers", "one\n") == (1, True)
+        assert pdoc_put_raw(conn, project_id, "numbers", "one\n") == (1, False)
+        assert pdoc_put_raw(conn, project_id, "numbers", "two\n") == (2, True)
         story_v1 = current_doc(conn, row["id"], "storyboard")
         assert story_v1["version"] == 1
         v2, new = doc_put_raw(conn, row["id"], "storyboard",
@@ -1367,6 +1465,26 @@ def build_parser():
     psd.add_argument("--project")
     psd.add_argument("--season")
 
+    pdoc = sub.add_parser("pdoc")
+    dsub = pdoc.add_subparsers(dest="pdoc_cmd", required=True)
+    dl = dsub.add_parser("list")
+    dl.add_argument("--project")
+    dg = dsub.add_parser("get")
+    dg.add_argument("kind")
+    dg.add_argument("--project")
+    dp = dsub.add_parser("put")
+    dp.add_argument("kind")
+    dp.add_argument("--file")
+    dp.add_argument("--project")
+    dp.add_argument("--note")
+    de = dsub.add_parser("export")
+    de.add_argument("kind")
+    de.add_argument("--out", required=True)
+    de.add_argument("--project")
+    di = dsub.add_parser("import")
+    di.add_argument("--root", required=True)
+    di.add_argument("--project")
+
     sub.add_parser("self-test")
     return p
 
@@ -1393,6 +1511,7 @@ def main():
         "schema": cmd_schema,
         "setup": cmd_setup,
         "plan": cmd_plan,
+        "pdoc": cmd_pdoc,
         "backup": cmd_backup,
     }[args.cmd]
     if args.cmd == "backup":
