@@ -368,6 +368,37 @@ list, priorities and definition of done are in [`TODO.md`](TODO.md).
 - **A replica is only as good as its references.** When good photographs of the real object cannot be found, the
   agent asks you for some; without them, it says what it could not match.
 
+## Fork and upstream
+
+This repository is the Facta-Dev fork: `origin` is
+`Facta-Dev/motion-educator`, `upstream` is `zeative/motion-educator`. `main`
+on `origin` is the working branch and is what a private workspace copies or
+pins to (`v1.0.0`, see `CHANGELOG.md`).
+
+What goes upstream:
+
+- generic kit changes: engine, tools, templates, docs, tests, determinism and
+  performance fixes;
+- nothing from the private production repository: no film data, delivered
+  documents, series builders, private paths, credentials or delivery notes.
+
+Sync policy:
+
+```sh
+git fetch upstream
+git log --oneline main..upstream/main      # what upstream has
+git switch -c upstream-sync
+git merge upstream/main                    # or rebase the local commits
+npm run test:unit && npm test              # gate, cache, retime and smoke
+git switch main && git merge upstream-sync
+git push origin main
+```
+
+A change intended for upstream goes out as a topic branch from `main` and a
+pull request to `zeative`; a change that only makes sense for the Facta
+series stays on `origin`. Tags are cut on `origin` from a green `main`; the
+private repository pins the kit by tag, not by a moving branch.
+
 ## Licence
 
 [MIT](LICENSE). The films you make with it are yours: the licence covers this repository's code, documents and

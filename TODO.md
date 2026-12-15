@@ -142,7 +142,7 @@ Remaining:
   three.js, GSAP (its own no-charge licence, not MIT), fontsource fonts
   (OFL-1.1), Okabe-Ito (design reference only; no palette data bundled),
   Mixkit, NASA and ElevenLabs, verified against the installed packages.
-- [ ] Document the fork relationship and upstream sync policy
+- [x] Document the fork relationship and upstream sync policy
   (`origin` Facta-Dev, `upstream` zeative) in `README.md`.
 
 ## P2 — Tooling and DX
@@ -176,10 +176,12 @@ Remaining:
 
 ## P3 — Release hygiene
 
-- [ ] Tag kit versions (`v1.x`) and keep a `CHANGELOG.md`; the kit is consumed
-  as a skill, so an install pin needs a version to pin to.
-- [ ] Decide the upstream policy: which local commits are intended for
-  `zeative/motion-educator` and which stay in the Facta-Dev fork.
+- [x] Tag kit versions (`v1.x`) and keep a `CHANGELOG.md`; the kit is consumed
+  as a skill, so an install pin needs a version to pin to. `v1.0.0` is tagged
+  on the release commit.
+- [x] Decide the upstream policy: generic kit changes go to
+  `zeative/motion-educator`; production data, series builders, private paths
+  and delivery notes stay on `Facta-Dev`. The sync commands are in `README.md`.
 
 ## Definition of done for P0
 
