@@ -62,9 +62,10 @@ Remaining:
   does not match.
 - [x] **Document the contracts.** `docs/registry.md` covers the document
   kinds, the schema table and the commands.
-- [ ] **Single source for the numbers gate.** If a film declares `facts`,
-  `storyboard.mjs` should verify every on-screen number maps to a fact row
-  (this is manual in the series today).
+- [x] **Single source for the numbers gate.** `storyboard-gate.mjs` reads the
+  number tokens in a caption, requires the shot to cite a fact (error), and
+  warns when no cited claim carries the number. Claims may state it in words
+  or with a thousands separator. The 38 series films keep 0 errors.
 
 ## P0 — Tests
 

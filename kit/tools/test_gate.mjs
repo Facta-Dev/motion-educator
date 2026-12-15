@@ -2,7 +2,7 @@
 //   node --test kit/tools/test_gate.mjs
 import test from "node:test";
 import assert from "node:assert/strict";
-import { checkStoryboard } from "./storyboard-gate.mjs";
+import { checkStoryboard, claimHasNumber, numberTokens } from "./storyboard-gate.mjs";
 
 const TEMPLATE = { name: "Graphite Glass", status: "ready", defaults: { format: "1920x1080" } };
 const camera = "Wide from the left, a 35 mm lens, the glass panel in focus.";
@@ -235,4 +235,42 @@ test("a portrait short that does not loop", () => {
   sb.format = "1080x1920";
   const r = report(sb, { take: takeFor(sb) });
   assert.ok(matches(r, /a portrait short that does not loop/), all(r).join("\n"));
+});
+
+// ── The numbers gate ───────────────────────────────────────────────────────
+test("a caption's number found in the cited claim raises no warning", () => {
+  const sb = base();
+  sb.shots[1].caption = "It scatters 5 times more.";
+  const r = report(sb);
+  assert.ok(!all(r).some((line) => /caption's number/.test(line)), all(r).join("\n"));
+});
+
+test("a caption's number the cited claim does not carry is a warning", () => {
+  const sb = base();
+  sb.shots[1].caption = "It scatters 7 times more.";
+  const r = report(sb);
+  assert.ok(matches(r, /caption's number "7" is not in the claim/), all(r).join("\n"));
+});
+
+test("a claim that states the number as a word still maps", () => {
+  const sb = base();
+  sb.shots[1].caption = "It scatters 5 times more.";
+  const r = report(sb);
+  assert.ok(!all(r).some((line) => /caption's number "5"/.test(line)), all(r).join("\n"));
+});
+
+test("a claim that states the number in digits maps", () => {
+  const sb = base();
+  sb.facts[0].claim = "There are 19 open claims, each with an owner.";
+  sb.shots[1].caption = "19 open claims.";
+  const r = report(sb);
+  assert.ok(!all(r).some((line) => /caption's number "19"/.test(line)), all(r).join("\n"));
+});
+
+test("numberTokens normalizes versions, dates and thousands", () => {
+  assert.deepEqual(numberTokens("v1.2.3 · 40,000 · 2026-12-15"), ["1.2.3", "40.000", "40000", "2026", "12", "15"]);
+  assert.equal(claimHasNumber("forty thousand, 40.000", "40000"), true);
+  assert.equal(claimHasNumber("four due dates", "4"), true);
+  assert.equal(claimHasNumber("three domains", "3"), true);
+  assert.equal(claimHasNumber("no episode", "0"), true);
 });

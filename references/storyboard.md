@@ -102,7 +102,7 @@ of the script (`narration.md`, `voice.md`); its shot times are then set by the r
 | Captions | a caption or a spoken line on at least 85% of shots that are not pure type | the film must explain itself on mute |
 | Reading speed | caption characters / (shot length - 0.5 s): 17 is comfortable, 21 is the limit | a caption nobody can finish teaches nothing |
 | Caption length | 104 characters | two lines |
-| Numbers | a caption or a spoken line with a digit must cite a fact | a number is a claim |
+| Numbers | a caption or a spoken line with a digit must cite a fact; a caption's number should also be found in the cited claim (warning) | a number is a claim |
 | The script | warnings for: a sentence too long for the ear, three clipped sentences in a row, no opening question, digits in a spoken line, written-register Indonesian, machine-made phrases, a caption that repeats its line | narration is heard once, by ear |
 | Variety | at least four types; never three of the same in a row | the eye needs a new kind of picture |
 | Shape | starts at 0, no gaps, ends on the duration; at least three acts; a `recap` shot; ends on `recap` or `endcard` | |

@@ -19,6 +19,37 @@ const TELLS = [/\bin this video\b/i, /\blet'?s dive\b/i, /\bdelve\b/i, /\bto und
 
 export const plain = (text) => text.replace(/\[[^\]]*\]/g, " ").replaceAll("*", "").replace(/\s+/g, " ").trim();
 
+// A number on screen is a claim. These helpers read the tokens out of a
+// caption and look for them in the claim of the fact the shot cites; small
+// numbers count in words too, because a claim often says "four", not "4".
+const NUMBER_WORDS = {
+  0: ["zero", "cero", "nol", "no", "without", "sin", "tanpa", "ningún", "ninguno", "ninguna"], 1: ["one", "uno", "satu"], 2: ["two", "dos", "dua"],
+  3: ["three", "tres", "tiga"], 4: ["four", "cuatro", "empat"], 5: ["five", "cinco", "lima"],
+  6: ["six", "seis", "enam"], 7: ["seven", "siete", "tujuh"], 8: ["eight", "ocho", "delapan"],
+  9: ["nine", "nueve", "sembilan"], 10: ["ten", "diez", "sepuluh"],
+};
+const normalizeNumber = (raw) => raw.replaceAll(",", ".").replace(/^0+(?=\d)/, "");
+// "40.000" and "40,000" are forty thousand, not forty-point-zero-zero-zero.
+const compactNumber = (token) => token.replace(/[.,](?=\d{3}(?:[.,]|$))/g, "").replace(/^0+(?=\d)/, "");
+export function numberTokens(text) {
+  const tokens = [];
+  for (const raw of String(text ?? "").match(/\d+(?:[.,]\d+)*/g) ?? []) {
+    const token = normalizeNumber(raw);
+    tokens.push(token);
+    const compact = compactNumber(token);
+    if (compact !== token) tokens.push(compact);
+  }
+  return tokens;
+}
+export function claimHasNumber(claim, token) {
+  const text = String(claim ?? "");
+  if (numberTokens(text).includes(token)) return true;
+  if (token.includes(".")) return false;
+  const value = Number(token);
+  return (NUMBER_WORDS[value] ?? []).some((word) => new RegExp(`\\b${word}\\b`, "i").test(text));
+}
+export { NUMBER_WORDS };
+
 // The gate. Every rule in references/storyboard.md that can be decided from
 // the document alone. `take` is the voice document (or null); `template` is
 // the parsed template.json (or null when the storyboard names one that is not
@@ -177,8 +208,8 @@ export function checkStoryboard(sb, { take = null, template = null } = {}) {
         const speed = plain(shot.voice).length / Math.max(0.3, dur - 0.3);
         if (speed > 27) err(where, `the spoken line is ${plain(shot.voice).length} characters for a ${dur.toFixed(1)} s shot: no voice speaks that fast (the take will set the real length)`);
       }
-      if (/\d/.test(shot.voice) && !(shot.facts?.length > 0)) err(where, "the spoken line states a number but the shot cites no fact");
-      else if (/\b(juta|ribu|ratus|persen|miliar|million|thousand|hundred|percent|billion)\b/i.test(shot.voice) && !(shot.facts?.length > 0)) err(where, "the spoken line states a number but the shot cites no fact");
+      const statesNumber = /\d/.test(shot.voice) || /\b(juta|ribu|ratus|persen|miliar|million|thousand|hundred|percent|billion)\b/i.test(shot.voice);
+      if (statesNumber && !(shot.facts?.length > 0)) err(where, "the spoken line states a number but the shot cites no fact");
     }
     // Captions are read, so they get a reading-speed check. (A shot with no caption shows its spoken line instead.)
     if (shot.caption) {
@@ -193,6 +224,15 @@ export function checkStoryboard(sb, { take = null, template = null } = {}) {
     for (const id of shot.facts ?? []) {
       if (!facts.has(id)) err(where, `cites fact "${id}", which is not in the fact sheet`);
       used.add(id);
+    }
+    // The citation is the hard rule; the claim carrying the number is the
+    // check a person did by hand in the series. Warn, because a claim may
+    // state the same figure in words or in another unit.
+    if (facts.size && shot.facts?.length && shot.caption) {
+      const claims = shot.facts.map((id) => facts.get(id)?.claim ?? "").join(" ");
+      for (const token of new Set(numberTokens(shot.caption))) {
+        if (!claimHasNumber(claims, token)) warn(where, `the caption's number "${token}" is not in the claim of the fact(s) it cites (${shot.facts.join(", ")}): say which row carries it`);
+      }
     }
     // The frames: the shot drawn, more than once, in the frame's own coordinates.
     const frames = shot.frames ?? [];
