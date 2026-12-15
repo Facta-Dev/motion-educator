@@ -1,7 +1,7 @@
 {
   "name": "motion-educator",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "module",
   "description": "A skill and a film engine for educational motion videos: storyboard first, then a film drawn frame by frame.",
   "scripts": {

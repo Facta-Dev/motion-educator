@@ -25,7 +25,9 @@ validator supports the subset the kit uses:
 It reports the JSON path of every failure (`storyboard.shots[3].type: must be
 one of [...]`). `doc put` refuses the write; `doc validate` re-checks the
 current documents; `schema validate KIND [--file PATH]` checks an arbitrary
-body (used by `render.mjs`/`check.mjs` for template assets).
+body (used by `render.mjs`/`check.mjs` for template assets and by
+`storyboard.mjs` for an existing `cues` document). A malformed cue sheet
+stops the gate with `cues.json: cues.events[0].t: ...`.
 
 ## Storyboard in practice
 

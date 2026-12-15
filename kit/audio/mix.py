@@ -33,6 +33,8 @@ from pathlib import Path
 
 import numpy as np
 
+from cues import cue_span
+
 HERE = Path(__file__).resolve().parent
 SR = 48000
 args = sys.argv[1:]
@@ -220,9 +222,7 @@ for e in events:
     pan = e.get("pan", 0)
     s = s * np.array([min(1, 1 - pan), min(1, 1 + pan)])
     align = e.get("align", "start")
-    offset = {"peak": peak_at, "end": len(s), "start": 0}[align]
-    i = int(e["t"] * SR) - offset
-    a, b = max(0, i), min(N, i + len(s))
+    i, a, b = cue_span(e["t"], len(s), peak_at, align, N, SR)
     if b > a:
         fx[a:b] += s[a - i : b - i]
     e["_at"], e["_len"] = i, len(s)

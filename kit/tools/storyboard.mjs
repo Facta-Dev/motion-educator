@@ -12,7 +12,7 @@ import { createRequire } from "node:module";
 import { dirname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { sketch } from "./sketch.mjs";
-import { getDoc } from "./store.mjs";
+import { getDoc, validateDoc } from "./store.mjs";
 import { checkStoryboard } from "./storyboard-gate.mjs";
 import { findTemplate } from "./template.mjs";
 import { cli } from "./cli.mjs";
@@ -27,6 +27,12 @@ if (!sb) throw new Error(`no storyboard document in ${film} (registry or storybo
 const take = getDoc(film, "voice");
 const template = sb.template ? (findTemplate(film, sb.template)?.body ?? null) : null;
 const { errors, warns, shots, facts, acts, frameCount, narrated, cutToTake, W, H, portrait } = checkStoryboard(sb, { take, template });
+// The cue sheet is a contract too: a malformed one fails here, before a render.
+const cues = getDoc(film, "cues");
+if (cues) {
+  const verdict = validateDoc(film, "cues", cues);
+  for (const problem of verdict.errors) errors.push(`cues.json: ${problem}`);
+}
 
 // ── The board ──────────────────────────────────────────────────────────────
 const esc = (text) => String(text ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);

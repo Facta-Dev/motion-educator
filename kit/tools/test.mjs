@@ -249,6 +249,13 @@ try {
     assert(/DRIFT\s+background/.test(wrong), "a Stickman film passed as Chalkboard");
   });
 
+  test("a malformed cue sheet fails the storyboard gate with its JSON path", () => {
+    const drawn = join(workspace, "films", "drawn");
+    writeFileSync(join(drawn, "cues.json"), JSON.stringify({ events: [{ t: "soon", file: "x" }] }));
+    const out = run("node", [join(workspace, "kit", "tools", "storyboard.mjs"), drawn], { expect: 1 });
+    assert(/cues\.json: cues\.events\[0\]\.t/.test(out), out.trim().split("\n").filter((line) => line.includes("cues.json")).join(" | "));
+  });
+
   test("the reference tools read drawings on twos and find a clip's offset", () => {
     const ref = join(workspace, "ref");
     const twos = join(ref, "twos.mp4");

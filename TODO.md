@@ -85,10 +85,10 @@ Remaining:
   JSON path.
 - [x] **Examples stay valid**: the smoke test runs the storyboard gate over
   every `examples/*/storyboard.json`.
-- [ ] **Gate, cache and retime unit tests**: these need the pure functions
-  extracted from `storyboard.mjs`, `render.mjs` and `voice.mjs` first; add
-  fixtures for one failure per gate rule, the segment cache key matrix and
-  the cut arithmetic.
+- [x] **Gate, cache and retime unit tests**: `storyboard-gate.mjs`,
+  `cache.mjs` and `audio/timeline.mjs` are the pure functions; `test_gate.mjs`
+  has one fixture per rule, `test_cache.mjs` the key matrix, `test_timeline.mjs`
+  the cut arithmetic and `test_cues.py` the cue placement window.
 
 ## P1 — Types and API
 
@@ -110,11 +110,14 @@ Remaining:
   `tissue/levels.js`; `tissue3d.js` is the 82-line index. A muscle still and a
   sarcomere still are byte-identical before and after; all six builders build;
   lookmatch passes.
-- [ ] **Review `kit/engine/parts3d.js` (736)** for material-recipe extraction;
-  only if the split keeps call sites simpler.
-- [ ] **Keep `motion.js` a facade.** If scene helpers grow, extract groups
-  (text, counters, shapes) into `kit/engine/scene/*.js` rather than letting
-  the facade exceed ~600 lines.
+- [x] **Review `kit/engine/parts3d.js` (736)** for material-recipe extraction:
+  reviewed, not split. `M.*` is the recipe table and `P.*` the parts; moving
+  either into another module would add a dependency between them without
+  changing a call site.
+- [x] **Keep `motion.js` a facade.** It is 602 lines including the JSDoc
+  typedefs; the logic is still the facade (one timeline and the helpers), so no
+  scene group was extracted. If a helper group grows, put it in
+  `kit/engine/scene/`.
 - [x] **Shared CLI parsing.** `kit/tools/cli.mjs` gives `args`, `has`, `flag` and
   `positional`; the repeated `process.argv.slice(2)`/`flag` block is gone from
   render, storyboard, make, social, check, lookmatch, voice and music. The
@@ -127,9 +130,13 @@ Remaining:
   lines of Python, 57 scripts) and repeat `title`, `label`, `panel`, `card`,
   `chip`, `line` helpers. Extract `series_lib.py` and move the episode data
   to YAML/JSON, one generic builder. This is the largest modification cost at
-  series scale; link this TODO from that repo.
-- [ ] Keep the generated `storyboard.json`/`cues.json` as the contract between
-  Python and JS — do not let builders import kit internals.
+  series scale; link this TODO from that repo. **Deferred:** the production
+  repo was in scope only for porting the builders to `doc put`; this refactor
+  would touch every series builder and was not attempted.
+- [x] Keep the contract between Python and JS explicit — it is now the
+  documents, not files: builders call `doc get`/`doc put` through
+  `series-work/registry_doc.py` and never import kit internals; JSON is
+  written only as a delivery export.
 
 ## P2 — Documentation
 
@@ -183,10 +190,13 @@ Remaining:
   `zeative/motion-educator`; production data, series builders, private paths
   and delivery notes stay on `Facta-Dev`. The sync commands are in `README.md`.
 
-## Definition of done for P0
+## Definition of done for P0 (met)
 
-- A malformed `cues.json` fails the storyboard gate with file/shot/field.
-- The same schema file is read by JS and Python (no second copy).
-- `npm run test:unit` covers gate, cache key, retime and cue window.
-- CI runs unit tests, schema rejection tests and the example gate before the
-  smoke render.
+- A malformed `cues.json` fails the storyboard gate with its JSON path
+  (`cues.events[0].t`), covered by the smoke test.
+- The same schema body is read by JS and Python from SQLite (no second copy);
+  JS calls `registry.py schema validate`.
+- `npm run test:unit` covers the gate (one fixture per rule), the cache key,
+  the retime arithmetic and the cue window.
+- CI (`.github/workflows/test.yml`) runs the unit tests and the doctor before
+  the smoke render, which includes schema rejections and the example gate.

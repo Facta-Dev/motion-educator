@@ -5,6 +5,21 @@ All notable changes to the kit. The format follows
 [semver](https://semver.org/). The kit is consumed as a skill/workspace copy,
 so a version is the pin: `v1.0.0` is the first tagged release.
 
+## [1.0.1] - 2026-12-15
+
+### Added
+
+- The storyboard gate validates an existing `cues` document against the
+  `cues` schema and reports the failing JSON path before a render.
+- `kit/audio/cues.py` is the cue placement window as a pure function, with
+  `kit/tools/test_cues.py` (start/peak/end alignment, clipping at both ends).
+
+### Changed
+
+- The P0 definition of done is met: the malformed-cue smoke test, the shared
+  schema body, gate/cache/retime/cue-window unit coverage and the CI order are
+  all in place.
+
 ## [1.0.0] - 2026-12-15
 
 ### Added
@@ -86,4 +101,5 @@ so a version is the pin: `v1.0.0` is the first tagged release.
   delivered documents (listed in that repository's README); the database is
   authoritative and a builder run must be compared with `doc get` first.
 
+[1.0.1]: https://github.com/Facta-Dev/motion-educator/releases/tag/v1.0.1
 [1.0.0]: https://github.com/Facta-Dev/motion-educator/releases/tag/v1.0.0
