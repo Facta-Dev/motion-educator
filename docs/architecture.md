@@ -20,14 +20,17 @@ kit/tools/registry.py     CLI adapter: argparse, composition root, output string
           |
           v
 kit/domain/services.py    application services (film sync, documents, plans, ...)
+kit/domain/knowledge.py   knowledge base: chunking, incremental index, hybrid search
 kit/domain/ports.py       Protocols: ProjectRepository, FilmRepository,
                           DocumentRepository, SchemaRepository, PlanRepository,
                           ProjectDocumentRepository, ReviewRepository,
-                          DeliveryRepository, RunRepository, UnitOfWork
+                          DeliveryRepository, RunRepository, KnowledgeRepository,
+                          EmbeddingProvider, UnitOfWork
           ^
           |  implemented structurally by
 kit/data/sqlite.py        SqliteStore: every query; connect/tx/default_db
-kit/data/schema.sql       all DDL and the current_* views (user_version = 6)
+kit/data/schema.sql       all DDL and the current_* views (user_version = 7)
+kit/data/ollama.py        OllamaEmbeddings: POST /api/embed, L2-normalized
 kit/data/seed.py          built-in schemas and the season-3 plan seed
 ```
 
