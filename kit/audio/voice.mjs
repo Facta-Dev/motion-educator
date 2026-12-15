@@ -30,16 +30,16 @@ import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { estimateWordTimes, languageCodeFor, performVertex, rateFromMime, transcribeWords } from "./vertex.mjs";
+import { getDoc, putDoc } from "../tools/store.mjs";
 
 const args = process.argv.slice(2);
 const flag = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
-const film = resolve(args.find((arg, i) => !arg.startsWith("--") && !["--take", "--words"].includes(args[i - 1]) && existsSync(join(arg, "storyboard.json"))) ?? ".");
-const boardFile = join(film, "storyboard.json");
-if (!existsSync(boardFile)) throw new Error("pass the film's folder (the one with storyboard.json)");
-const sb = JSON.parse(readFileSync(boardFile, "utf8"));
+const film = resolve(args.find((arg, i) => !arg.startsWith("--") && !["--take", "--words"].includes(args[i - 1]) && existsSync(arg)) ?? ".");
+const sb = getDoc(film, "storyboard");
+if (!sb) throw new Error("pass the film's folder (the one with its storyboard document)");
 const dir = join(film, "voice");
-const manifestFile = join(dir, "voice.json");
-let manifest = existsSync(manifestFile) ? JSON.parse(readFileSync(manifestFile, "utf8")) : null;
+let manifest = getDoc(film, "voice");
+if (manifest && manifest.invalidated) manifest = null;
 const vertex = args.includes("--vertex");
 const estimate = args.includes("--estimate-words");
 
@@ -132,13 +132,16 @@ async function bring(source, name) {
 }
 // Word times arrive in several shapes: { words: [{ text, start, end, type }] } from a transcription, a bare list of
 // the same, or [[start, end, word], ...].
-function readWords(file) {
-  const data = JSON.parse(readFileSync(file, "utf8"));
+function parseWords(data) {
   const list = Array.isArray(data) ? data : (data.words ?? data.transcripts?.[0]?.words ?? []);
   return list
     .map((w) => (Array.isArray(w) ? { start: w[0], end: w[1], text: w[2] } : { start: w.start ?? w.start_time, end: w.end ?? w.end_time, text: w.text ?? w.word, type: w.type }))
     // A delivery tag such as [warmly] can come back in the list as if it were a word; it was not said.
     .filter((w) => w.text?.trim() && !/^\[.*\]$/.test(w.text.trim()) && (w.type ?? "word") === "word" && Number.isFinite(w.start) && Number.isFinite(w.end));
+}
+
+function readWords(file) {
+  return parseWords(JSON.parse(readFileSync(file, "utf8")));
 }
 // Lines the heard words up with the written ones (longest common run of matching words), then gives every written
 // word a time: its own where it was heard, otherwise shared out between its neighbours by length.
@@ -196,7 +199,9 @@ if (args.includes("--take")) {
   const takeFile = await bring(flag("--take"), "take.mp3");
   if (!flag("--words")) throw new Error("--take needs --words: the time of every word in the take (transcribe it with word times, then pass that file or URL)");
   const wordsFile = await bring(flag("--words"), "words.json");
-  store(takeFile, readWords(wordsFile), "take and transcription");
+  const wordsDoc = JSON.parse(readFileSync(wordsFile, "utf8"));
+  putDoc(film, "words", wordsDoc);
+  store(takeFile, parseWords(wordsDoc), "take and transcription");
 }
 
 // ── Vertex AI: one Gemini TTS take, then its word times ────────────────────
@@ -209,16 +214,16 @@ if (args.includes("--transcribe") || (args.includes("--generate") && vertex)) {
     writeTake(performed, takeFile);
     // What this take was performed from, for the recovery path (--transcribe): the manifest is about to be
     // invalidated, and a script edited between the TTS and the word times must not be blessed silently.
-    writeFileSync(join(dir, "take.json"), `${JSON.stringify({ sha: sha(), model: performed.model, voice: performed.voiceName, languageCode: performed.languageCode }, null, 2)}\n`);
+    putDoc(film, "take", { sha: sha(), model: performed.model, voice: performed.voiceName, languageCode: performed.languageCode });
     // The old cut describes the old take: until the new word times land, there is no manifest to trust.
-    rmSync(manifestFile, { force: true });
+    putDoc(film, "voice", { version: 0, invalidated: true, sha: sha() });
     manifest = null;
   } else if (!existsSync(takeFile)) {
     throw new Error("--transcribe needs a take at voice/take.mp3: run --generate (or --generate --vertex) first");
   } else if (manifest?.version === 2 && manifest.sha !== sha()) {
     throw new Error("the script or the voice changed after this take was performed: perform it again (--generate or --generate --vertex) instead of timing the old take");
-  } else if (!manifest && existsSync(join(dir, "take.json"))) {
-    const mark = JSON.parse(readFileSync(join(dir, "take.json"), "utf8"));
+  } else if (!manifest && getDoc(film, "take")) {
+    const mark = getDoc(film, "take");
     if (mark.sha && mark.sha !== sha()) throw new Error("the script or the voice changed after this take was performed: perform it again (--generate or --generate --vertex) instead of timing the old take");
   }
   let heard;
@@ -234,7 +239,7 @@ if (args.includes("--transcribe") || (args.includes("--generate") && vertex)) {
   }
   const fromVertex = sb.voice?.provider === "vertex";
   const voiceSource = fromVertex ? "Vertex TTS" : "the saved take";
-  writeFileSync(join(dir, "words.json"), `${JSON.stringify({ words: heard })}\n`);
+  putDoc(film, "words", { words: heard });
   store(takeFile, heard, estimated ? `${voiceSource}, word times estimated from the script` : `${voiceSource} and Speech-to-Text`);
   if (fromVertex) manifest.provider = "vertex";
   manifest.estimated = estimated;
@@ -282,7 +287,7 @@ if (args.includes("--transcribe") || (args.includes("--generate") && vertex)) {
     if (ch === "]") depth = Math.max(0, depth - 1);
   });
   if (word) heard.push({ text: word, start: from, end: a.character_end_times_seconds.at(-1) });
-  writeFileSync(join(dir, "words.json"), `${JSON.stringify({ words: heard.map((w) => ({ ...w, type: "word" })) })}\n`);
+  putDoc(film, "words", { words: heard.map((w) => ({ ...w, type: "word" })) });
   store(join(dir, "take.mp3"), heard, "ElevenLabs API with timestamps");
 }
 
@@ -386,11 +391,11 @@ function retime() {
   const plan = timeline();
   Object.assign(manifest, { pieces: plan.pieces, film: plan.said, duration: plan.duration });
   mkdirSync(dir, { recursive: true });
-  writeFileSync(manifestFile, `${JSON.stringify(manifest, null, 2)}\n`);
-  const board = JSON.parse(readFileSync(boardFile, "utf8"));
+  putDoc(film, "voice", manifest);
+  const board = getDoc(film, "storyboard");
   for (const shot of board.shots) Object.assign(shot, plan.times[shot.id]);
   board.duration = plan.duration;
-  writeFileSync(boardFile, `${JSON.stringify(board, null, 2)}\n`);
+  putDoc(film, "storyboard", board);
   for (const shot of shots) Object.assign(shot, plan.times[shot.id]);
   sb.duration = plan.duration;
   writeSubtitles(plan);
@@ -400,9 +405,10 @@ function retime() {
 // Shots split, joined or renamed after the take, with the words unchanged: the take still fits, so match its words
 // to the shots again before cutting.
 if (manifest?.version === 2 && args.includes("--retime") && speaking.some((shot) => !manifest.lines[shot.id])) {
-  if (!existsSync(join(dir, "words.json"))) throw new Error("the shots changed since the take and voice/words.json is missing: hand the take back with --take and --words");
+  const wordsDoc = getDoc(film, "words");
+  if (!wordsDoc) throw new Error("the shots changed since the take and the words document is missing: hand the take back with --take and --words");
   const kept = { provider: manifest.provider, estimated: manifest.estimated };
-  store(join(dir, manifest.take.file), readWords(join(dir, "words.json")), manifest.source);
+  store(join(dir, manifest.take.file), parseWords(wordsDoc), manifest.source);
   if (kept.provider) manifest.provider = kept.provider;
   if (kept.estimated) {
     manifest.estimated = true;

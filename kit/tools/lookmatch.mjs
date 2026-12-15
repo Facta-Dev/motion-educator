@@ -13,6 +13,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { decode, decodeVideo, deltaE, hexToLab, listFrames, probeVideo } from "./analysis.mjs";
+import { getDoc } from "./store.mjs";
 import { lookOf, motionOf, shoot, uri } from "./reference.mjs";
 
 // How far a film may sit from its template before it is called a drift. The golden stills of a concept template are
@@ -31,7 +32,7 @@ const covered = (a, b, limit = 15) => {
 
 export async function lookmatch(filmDir, { template: key, frames: count = 8, sheet = true } = {}) {
   const film = resolve(filmDir);
-  const plan = existsSync(join(film, "storyboard.json")) ? JSON.parse(readFileSync(join(film, "storyboard.json"), "utf8")) : {};
+  const plan = getDoc(film, "storyboard") ?? {};
   key ??= plan.template;
   if (!key) return { key: null, lines: ["look: the storyboard names no template, so the film is in the house look and there are no golden stills to match"], drifts: 0 };
   let workspace = film;

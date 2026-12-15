@@ -38,6 +38,37 @@ SR = 48000
 args = sys.argv[1:]
 film = Path(next(arg for arg in args if not arg.startswith("--") and Path(arg).is_dir())).resolve()
 
+# The registry is the source of truth; the file is the fallback for a film
+# outside a project (a scratch copy, the smoke test).
+sys.path.insert(0, str(HERE.parent / "tools"))
+try:
+    from registry import connect as _reg_connect, current_doc as _reg_doc
+    from registry import default_db as _reg_db, film_row as _reg_film
+except Exception:  # noqa: BLE001 - the mixer must still run on a bare checkout
+    _reg_connect = None
+
+
+def project_db(film_path):
+    for parent in (Path(film_path).resolve(), *Path(film_path).resolve().parents):
+        candidate = parent / ".motion" / "registry.db"
+        if candidate.exists():
+            return str(candidate)
+    return _reg_db()
+
+
+def load_doc(kind, fallback):
+    if _reg_connect:
+        try:
+            conn = _reg_connect(project_db(film))
+            _, _, row = _reg_film(conn, film)
+            if row:
+                doc = _reg_doc(conn, row["id"], kind)
+                if doc:
+                    return json.loads(doc["body"])
+        except (Exception, SystemExit):
+            pass
+    return json.loads((film / fallback).read_text())
+
 
 def opt(name, default):
     return args[args.index(name) + 1] if name in args else default
@@ -67,11 +98,13 @@ out = Path(opt("--out", film / "out" / f"{film.name}.mp4"))
 
 duration = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(picture)], capture_output=True, text=True).stdout)
 N = int(round(duration * SR))
-plan = json.loads((film / "cues.json").read_text())
+plan = load_doc("cues", "cues.json")
 events = [] if "--no-sfx" in args else plan["events"]
 # A short made to loop (the storyboard's "loop"): the end runs straight into the start, in the sound as in the picture.
-board = film / "storyboard.json"
-loop = bool(json.loads(board.read_text()).get("loop")) if board.exists() else False
+try:
+    loop = bool(load_doc("storyboard", "storyboard.json").get("loop"))
+except FileNotFoundError:
+    loop = False
 report = []
 
 # Music: the chosen window of the track, levelled to its target, faded at both ends.
@@ -227,7 +260,7 @@ if lines_file.exists() and "--no-voice" not in args:
             report.append(f"{piece['at']:6.2f}s  voice        take {piece['from']:.2f}-{piece['to']:.2f} s")
     else:
         # The old way: one recording a shot, each started on its first sound.
-        shots = json.loads((film / "storyboard.json").read_text())["shots"]
+        shots = load_doc("storyboard", "storyboard.json")["shots"]
         for shot in shots:
             line = recorded.get("lines", {}).get(shot["id"])
             if not line or not shot.get("voice"):

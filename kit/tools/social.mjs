@@ -7,12 +7,13 @@
 // person to approve. No engagement numbers are invented and nothing is posted by this tool.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
+import { getDoc } from "./store.mjs";
 
 const args = process.argv.slice(2);
 const flag = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
-const film = resolve(args.find((arg) => !arg.startsWith("--") && existsSync(join(arg, "storyboard.json"))) ?? ".");
-if (!existsSync(join(film, "storyboard.json"))) throw new Error("pass the film's folder (the one with storyboard.json)");
-const sb = JSON.parse(readFileSync(join(film, "storyboard.json"), "utf8"));
+const film = resolve(args.find((arg) => !arg.startsWith("--") && existsSync(arg)) ?? ".");
+const sb = getDoc(film, "storyboard");
+if (!sb) throw new Error("pass the film's folder (the one with its storyboard document)");
 const name = basename(film);
 const out = resolve(flag("--out") ?? join(film, "social"));
 const link = flag("--link") ?? sb.links?.[0] ?? "";

@@ -11,6 +11,7 @@
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { importDocs, syncFilm } from "./store.mjs";
 
 const skill = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const argv = process.argv.slice(2);
@@ -96,4 +97,6 @@ if (portrait) {
   }
   writeFileSync(plan, `${JSON.stringify(out, null, 2)}\n`);
 }
+syncFilm(film);
+importDocs(film);
 console.log(`made ${film}${template ? ` in the ${template.name} template (read templates/${template.key}/template.md)` : ""}\nnext: write ${join(film, "storyboard.json")}, then: node kit/tools/storyboard.mjs films/${name} --png`);

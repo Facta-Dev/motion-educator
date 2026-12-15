@@ -8,6 +8,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
+import { getDoc } from "./store.mjs";
 
 const film = resolve(process.argv[2] ?? ".");
 const picture = join(film, "out", "picture.mp4");
@@ -20,7 +21,7 @@ console.log(`picture: ${probe(picture, "stream=width,height").match(/\d+/g).slic
 const errors = spawnSync("ffmpeg", ["-v", "error", "-i", picture, "-f", "null", "-"]).stderr.toString().trim();
 console.log(errors ? `decode errors:\n${errors}` : "decodes cleanly");
 // The picture must be as long as the plan: a timeline that runs on past its last shot shows as a frozen tail.
-const plan = existsSync(join(film, "storyboard.json")) ? JSON.parse(readFileSync(join(film, "storyboard.json"), "utf8")) : null;
+const plan = getDoc(film, "storyboard");
 if (plan?.duration && Math.abs(duration - plan.duration) > 1.5 / fps + 0.01) console.log(`  <- the picture is ${duration.toFixed(3)} s but the storyboard is ${plan.duration.toFixed(3)} s: something in film.js runs past the last shot, or the storyboard changed after the render`);
 
 // A film made to loop: its last frame must lead into its first without a jump. Compare the two (SSIM, 1 = the same

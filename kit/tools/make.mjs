@@ -12,10 +12,10 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { exportDocs, getDoc, importDocs, syncFilm } from "./store.mjs";
 
 const args = process.argv.slice(2);
-const film = resolve(args.find((arg) => !arg.startsWith("--") && existsSync(join(arg, "storyboard.json"))) ?? ".");
-if (!existsSync(join(film, "storyboard.json"))) throw new Error("pass the film's folder (the one with storyboard.json)");
+const film = resolve(args.find((arg) => !arg.startsWith("--") && existsSync(arg)) ?? ".");
 const kit = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const name = basename(film);
 const draft = args.includes("--draft");
@@ -23,7 +23,11 @@ const only = args.includes("--only") ? ["--only", args[args.indexOf("--only") + 
 // Passed on to the renderer as given.
 const jobs = args.includes("--jobs") ? ["--jobs", args[args.indexOf("--jobs") + 1]] : [];
 const link = args.includes("--link") ? ["--link", args[args.indexOf("--link") + 1]] : [];
-const sb = JSON.parse(readFileSync(join(film, "storyboard.json"), "utf8"));
+// Capture any file a builder or a person edited into the database before reading it.
+syncFilm(film);
+importDocs(film);
+const sb = getDoc(film, "storyboard");
+if (!sb) throw new Error("pass the film's folder (the one with its storyboard document)");
 const began = Date.now();
 
 function step(title, cmd, cmdArgs) {

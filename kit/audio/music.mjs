@@ -20,12 +20,13 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { join, relative, resolve } from "node:path";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { getDoc } from "../tools/store.mjs";
 
 const args = process.argv.slice(2);
 const flag = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
-const film = resolve(args.find((arg, i) => !arg.startsWith("--") && args[i - 1] !== "--prompt" && existsSync(join(arg, "storyboard.json"))) ?? ".");
-if (!existsSync(join(film, "storyboard.json"))) throw new Error("pass the film's folder (the one with storyboard.json)");
-const sb = JSON.parse(readFileSync(join(film, "storyboard.json"), "utf8"));
+const film = resolve(args.find((arg, i) => !arg.startsWith("--") && args[i - 1] !== "--prompt" && existsSync(arg)) ?? ".");
+const sb = getDoc(film, "storyboard");
+if (!sb) throw new Error("pass the film's folder (the one with its storyboard document)");
 const here = dirname(fileURLToPath(import.meta.url));
 const dir = join(film, "music");
 const bed = join(dir, "bed.mp3");

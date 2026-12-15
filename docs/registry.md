@@ -40,8 +40,11 @@ or a stale version rolls back whole, leaving no half-written state.
 
 File copies are **exports**, not sources. `doc export` regenerates them for
 tools that have not been ported yet; `doc verify` compares each file's hash
-with the database and fails on drift. The migration off the files is tracked
-in `TODO.md` (P0).
+with the database and fails on drift. All kit readers now go through
+`kit/tools/store.mjs` (or the same lookup in `mix.py`), the renderer serves
+`/storyboard.json` from the document, and `film add` + `doc put` can create a
+film with no JSON on disk at all. The series builders are the last writers of
+files; the dual write is removed with them (see `TODO.md`, P0).
 
 ```sh
 python3 kit/tools/registry.py doc list  FILM

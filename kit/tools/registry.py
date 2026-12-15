@@ -178,25 +178,28 @@ def number(pattern, text, cast=float):
     return cast(m.group(1)) if m else None
 
 
-def read_film(film):
+def read_film(conn, film):
     film = Path(film).expanduser().resolve()
+    row = conn.execute("SELECT id FROM films WHERE path=?", (str(film),)).fetchone()
+
+    def doc(kind):
+        current = current_doc(conn, row["id"], kind) if row else None
+        return json.loads(current["body"]) if current else None
+
     sb_path = film / "storyboard.json"
-    if not sb_path.exists():
-        raise SystemExit(f"registry: no storyboard.json in {film}")
-    sb = json.loads(sb_path.read_text())
+    sb = json.loads(sb_path.read_text()) if sb_path.exists() else doc("storyboard")
+    if not sb:
+        raise SystemExit(f"registry: no storyboard document or storyboard.json in {film}")
     slug = film.name
     m = re.match(r"(?:series-)?e(\d+)[-_](en|es)", slug)
     episode = int(m.group(1)) if m else None
     language = m.group(2) if m else sb.get("language")
 
-    voice = {}
     vpath = film / "voice" / "voice.json"
-    if vpath.exists():
-        voice = json.loads(vpath.read_text())
-    words = 0
+    voice = json.loads(vpath.read_text()) if vpath.exists() else (doc("voice") or {})
     wpath = film / "voice" / "words.json"
-    if wpath.exists():
-        words = sum(1 for w in json.loads(wpath.read_text()).get("words", []) if w.get("type", "word") == "word")
+    words_doc = json.loads(wpath.read_text()) if wpath.exists() else doc("words")
+    words = sum(1 for w in (words_doc or {}).get("words", []) if w.get("type", "word") == "word")
     take = voice.get("take") or {}
     take_duration = take.get("duration") or voice.get("duration")
     wpm = round(words / take_duration * 60, 1) if words and take_duration else None
@@ -286,8 +289,27 @@ def cmd_project_list(conn, args):
         print(f"{r['slug']:<24} {r['films']:>3} films  {r['root']}")
 
 
+def cmd_film_add(conn, args):
+    film = Path(args.film).expanduser().resolve()
+    film.mkdir(parents=True, exist_ok=True)
+    _, prow, _ = film_row(conn, film, args.project)
+    slug = film.name
+    m = re.match(r"(?:series-)?e(\d+)[-_](en|es)", slug)
+    episode = args.episode if args.episode is not None else (int(m.group(1)) if m else None)
+    language = args.language or (m.group(2) if m else None)
+    t = now()
+    conn.execute(
+        """INSERT INTO films (project_id, slug, episode, language, path, title, status, updated_at)
+           VALUES (?,?,?,?,?,?,'draft',?)
+           ON CONFLICT(project_id, slug) DO UPDATE SET episode=excluded.episode,
+             language=excluded.language, path=excluded.path, title=excluded.title, updated_at=excluded.updated_at""",
+        (prow["id"], slug, episode, language, str(film), args.title or slug, t),
+    )
+    print(f"film {slug} [draft] {film}")
+
+
 def cmd_film_sync(conn, args):
-    data = read_film(args.film)
+    data = read_film(conn, args.film)
     film_path, prow, existing = film_row(conn, args.film, args.project)
     if args.episode is not None:
         data["episode"] = args.episode
@@ -560,8 +582,7 @@ def cmd_doc(conn, args):
             if not cur:
                 continue
             if not path.exists():
-                print(f"{kind:<12} MISSING FILE  {rel}")
-                drift += 1
+                print(f"{kind:<12} DB-ONLY      {rel} (no compatibility export)")
                 continue
             file_sha = sha16(path)
             mark = "ok" if file_sha == cur["sha256"] else "DRIFT"
@@ -693,6 +714,12 @@ def build_parser():
 
     f = sub.add_parser("film")
     fsub = f.add_subparsers(dest="film_cmd", required=True)
+    fa = fsub.add_parser("add")
+    fa.add_argument("film")
+    fa.add_argument("--project")
+    fa.add_argument("--episode", type=int)
+    fa.add_argument("--language", choices=["en", "es"])
+    fa.add_argument("--title")
     sync = fsub.add_parser("sync")
     sync.add_argument("film")
     sync.add_argument("--project")
@@ -776,7 +803,7 @@ def main():
     handler = {
         "init": cmd_init,
         "project": lambda c, a: cmd_project_add(c, a) if a.project_cmd == "add" else cmd_project_list(c, a),
-        "film": cmd_film_sync,
+        "film": lambda c, a: cmd_film_add(c, a) if a.film_cmd == "add" else cmd_film_sync(c, a),
         "review": cmd_review_add,
         "deliver": cmd_deliver,
         "run": cmd_run,

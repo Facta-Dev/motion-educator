@@ -12,12 +12,12 @@ import { createRequire } from "node:module";
 import { dirname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { sketch, THINGS } from "./sketch.mjs";
+import { getDoc } from "./store.mjs";
 
 const args = process.argv.slice(2);
 const film = resolve(args.find((arg) => !arg.startsWith("--")) ?? ".");
-const file = join(film, "storyboard.json");
-if (!existsSync(file)) throw new Error(`no storyboard.json in ${film}`);
-const sb = JSON.parse(readFileSync(file, "utf8"));
+const sb = getDoc(film, "storyboard");
+if (!sb) throw new Error(`no storyboard document in ${film} (registry or storyboard.json)`);
 
 // ── The standard ───────────────────────────────────────────────────────────
 const TYPES = ["type", "object3d", "diagram", "chart", "macro", "wide", "ui", "compare", "recap", "endcard"];
@@ -31,7 +31,7 @@ const FRAMES = { each: 2, long: 3.4, perSecond: 1 / 1.25 };
 // storyboard's times are the take's. Before that, a shot's length is only a plan.
 const [W, H] = (sb.format ?? "1920x1080").split("x").map(Number);
 const portrait = H > W;
-const take = existsSync(join(film, "voice", "voice.json")) ? JSON.parse(readFileSync(join(film, "voice", "voice.json"), "utf8")) : null;
+const take = getDoc(film, "voice");
 const cutToTake = take?.version === 2 && Boolean(take.pieces);
 const plain = (text) => text.replace(/\[[^\]]*\]/g, " ").replaceAll("*", "").replace(/\s+/g, " ").trim();
 // Words that make Indonesian narration sound like a textbook, with what people say instead.

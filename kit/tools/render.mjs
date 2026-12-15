@@ -23,6 +23,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { getDoc, getDocMeta } from "./store.mjs";
 import { createRequire } from "node:module";
 import { availableParallelism } from "node:os";
 import { dirname, extname, join, normalize, relative, resolve } from "node:path";
@@ -56,7 +57,7 @@ const GL = HAS_GPU
       env: { VK_ICD_FILENAMES: LAVAPIPE, LP_NUM_THREADS: process.env.LP_NUM_THREADS ?? String(Math.max(1, Math.floor(availableParallelism() / Math.max(1, jobs)))) },
     };
 const SEGMENT = Number(flag("--segment") ?? 4);
-const plan = existsSync(join(film, "storyboard.json")) ? JSON.parse(readFileSync(join(film, "storyboard.json"), "utf8")) : {};
+const plan = getDoc(film, "storyboard") ?? {};
 // The visual template the film is made in (templates/<key>/template.json): its finishing pass and its frame steps.
 const lookFile = plan.template ? join(workspace, "templates", plan.template, "template.json") : null;
 if (lookFile && !existsSync(lookFile)) throw new Error(`the storyboard names the template "${plan.template}", but ${lookFile} is missing`);
@@ -72,7 +73,14 @@ if (!(W > 0 && H > 0) || W % 2 || H % 2) throw new Error(`the frame size "${W}x$
 const TYPES = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml" };
 Object.assign(TYPES, { ".png": "image/png", ".jpg": "image/jpeg", ".woff2": "font/woff2", ".json": "application/json", ".mp3": "audio/mpeg" });
 const server = createServer((req, res) => {
-  const file = normalize(join(workspace, decodeURIComponent(new URL(req.url, "http://x").pathname)));
+  const pathname = decodeURIComponent(new URL(req.url, "http://x").pathname);
+  // The page asks for storyboard.json; answer from the registry so the file is not needed.
+  if (pathname.endsWith("/storyboard.json")) {
+    res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+    res.end(JSON.stringify(plan));
+    return;
+  }
+  const file = normalize(join(workspace, pathname));
   if (!file.startsWith(workspace) || !existsSync(file) || !statSync(file).isFile()) {
     res.writeHead(404).end();
     return;
@@ -221,10 +229,13 @@ if (args.includes("--serve")) {
         else if (entry.isFile()) fingerprint.update(entry.name).update(readFileSync(path));
       }
     };
-    walk(film, (name) => ["out", "storyboard", "node_modules"].includes(name) || /^cues\.|^storyboard\.html$|\.mp3$|\.wav$|\.py$|^\./.test(name));
+    walk(film, (name) => ["out", "storyboard", "node_modules"].includes(name) || /^cues\.|^storyboard\.json$|^storyboard\.html$|\.mp3$|\.wav$|\.py$|^\./.test(name));
     walk(join(workspace, "kit", "engine"), () => false);
     walk(join(workspace, "kit", "css"), () => false);
     if (plan.template) walk(join(workspace, "templates", plan.template), () => false);
+    const doc = getDocMeta(film, "storyboard");
+    if (doc) fingerprint.update(`storyboard:${doc.version}:${doc.sha}`);
+    else if (existsSync(join(film, "storyboard.json"))) fingerprint.update(readFileSync(join(film, "storyboard.json")));
     fingerprint.update(`${W}x${H}@${fps}/${SEGMENT}${args.includes("--raw") ? "raw" : ""}`);
     const source = fingerprint.digest("hex");
     const stamp = join(segDir, `source-${fps}.sha`);

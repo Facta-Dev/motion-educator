@@ -25,23 +25,26 @@ Done:
 
 Remaining:
 
-- [ ] **Port `storyboard.mjs`** to read the storyboard with `doc get` (DB
-  first); stop requiring `storyboard.json` to exist.
-- [ ] **Port `make.mjs`, `check.mjs` and `social.mjs`** to the same reader.
-- [ ] **Port `render.mjs`**: hash the storyboard document version instead of
-  the file, and serve `/storyboard.json` from the database to the page so the
-  browser never needs the file.
-- [ ] **Port `voice.mjs`**: read the storyboard, write `voice`, `words` and
-  `take` as documents, and make `--retime` a `doc put` on `storyboard`.
-- [ ] **Port `mix.py`** to read `cues` from the database.
-- [ ] **Port `new.mjs` and the scaffold** so a new film creates documents.
+- [x] **Port `storyboard.mjs`** to read the storyboard with `doc get`; the
+  gate also passes on a DB-only film with no `storyboard.json` on disk.
+- [x] **Port `make.mjs`, `check.mjs`, `social.mjs`, `lookmatch.mjs` and
+  `music.mjs`** to the same reader; `make` imports edited files first.
+- [x] **Port `render.mjs`**: the cache fingerprint uses the storyboard
+  document version, and the HTTP server answers `/storyboard.json` from the
+  database so the browser never reads the file.
+- [x] **Port `voice.mjs`**: storyboard, voice, words and take are documents;
+  `--retime` is a document write.
+- [x] **Port `mix.py`** to read `cues` and the storyboard document, with a
+  file fallback for films outside a project.
+- [x] **Port `new.mjs`** to register and import the scaffolded film.
+- [x] `film add` + `doc put` create a film without any JSON on disk.
 - [ ] **Port the series builders** (`motion-films/series-work/build-eNN.py`)
   to `doc put`; they are the last writers of `storyboard.json`/`cues.json`.
-- [ ] **Remove the JSON exports from film folders** once every reader is
-  ported; keep `doc export` only for external tools and delivery.
+- [ ] **Stop the dual write** in `store.putDoc` and remove the JSON exports
+  from film folders; keep `doc export` only for external tools and delivery.
 - [ ] `registry.py backup` (`VACUUM INTO`) before migrations and before
   committing the database.
-- [ ] Commit `.motion/registry.db` to the project's private repository; on a
+- [x] Commit `.motion/registry.db` to the project's private repository; on a
   fresh clone, `project add` re-registers the root path.
 
 ## P0 — Contracts
