@@ -142,6 +142,25 @@ outside any project prints a warning and the build still succeeds.
 - `reviews` — round, verdict, summary, findings JSON, reviewer.
 - `deliveries` — destination path and timestamp.
 - `runs` — stage, status, note and the full state JSON (the pair files).
+- `plan_episodes` — the season plan: code, track (`feature`/`product`), slug,
+  title, promise, target seconds and word budgets, beat map, sources, status
+  (`planned` → `scripted` → `voiced` → `rendered` → `reviewed` → `delivered`)
+  and batch. The plan is data, not a markdown file.
+
+## Season plans
+
+```sh
+python3 kit/tools/registry.py plan seed --project el-contrato
+python3 kit/tools/registry.py plan list --project el-contrato
+python3 kit/tools/registry.py plan get E20 --project el-contrato
+python3 kit/tools/registry.py plan status E20 --project el-contrato --status rendered
+python3 kit/tools/registry.py plan set E20 --project el-contrato --promise "…" --beats beats.json
+```
+
+`plan seed` inserts the built-in season-3 plan (26 episodes: E20–E24 features,
+B01–B21 products) once; it never overwrites statuses already set. The six-beat
+archetype lives in `beats_json` (hook, problem, why, solution, benefit, CTA)
+with seconds and word budgets per track.
 
 Status only moves forward: a later `film sync` does not downgrade a
 `delivered` or `shipped` film.

@@ -245,7 +245,28 @@ CREATE VIEW IF NOT EXISTS current_schemas AS
   SELECT s.* FROM schemas s
   JOIN (SELECT kind, max(version) AS version FROM schemas GROUP BY kind) m
     ON m.kind = s.kind AND m.version = s.version;
-PRAGMA user_version = 3;
+CREATE TABLE IF NOT EXISTS plan_episodes (
+  id INTEGER PRIMARY KEY,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  season TEXT NOT NULL,
+  code TEXT NOT NULL,
+  track TEXT NOT NULL,
+  slug TEXT NOT NULL,
+  title TEXT,
+  promise TEXT,
+  min_seconds INTEGER,
+  max_seconds INTEGER,
+  word_min INTEGER,
+  word_max INTEGER,
+  beats_json TEXT,
+  sources_json TEXT,
+  status TEXT NOT NULL DEFAULT 'planned',
+  batch INTEGER,
+  notes TEXT,
+  updated_at TEXT NOT NULL,
+  UNIQUE (project_id, season, code)
+);
+PRAGMA user_version = 4;
 """
 
 
@@ -351,7 +372,7 @@ def connect(path):
     conn = sqlite3.connect(path, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA busy_timeout=60000")
     conn.execute("PRAGMA synchronous=NORMAL")
     # A database written by an older schema is copied before it is migrated.
     if existed and version < 3:
@@ -918,6 +939,215 @@ def cmd_setup(conn, args):
     print(f"setup {args.slug} at {root}" + (f" -> {args.github}" if args.create_repo else ""))
 
 
+FEATURE_BEATS = [
+    {"beat": "hook", "seconds": [3, 5]},
+    {"beat": "problem", "seconds": [12, 20]},
+    {"beat": "why", "seconds": [8, 12]},
+    {"beat": "solution", "seconds": [18, 30]},
+    {"beat": "benefit", "seconds": [20, 40]},
+    {"beat": "cta", "seconds": [5, 8]},
+]
+PRODUCT_BEATS = [
+    {"beat": "hook", "seconds": [5, 10]},
+    {"beat": "problem", "seconds": [20, 30]},
+    {"beat": "why", "seconds": [15, 25]},
+    {"beat": "solution", "seconds": [120, 170]},
+    {"beat": "benefit", "seconds": [80, 120]},
+    {"beat": "cta", "seconds": [10, 15]},
+]
+SEASON3_PLAN = [
+    ("E20", "feature", "the-extension-release", "The Extension Release",
+     "Four browser channels, one reviewed ZIP, no store rollback.", None),
+    ("E21", "feature", "the-cli-release", "The CLI Release",
+     "Seven channels, one signed build, zero publish tokens.", None),
+    ("E22", "feature", "the-mobile-release", "The Mobile Release",
+     "Three app variants, two store floors, keys never on laptops.", None),
+    ("E23", "feature", "the-pages-own-words", "The Page's Own Words",
+     "Per-page copy files, five rules, CI fails on a missing translation.",
+     "The missing-file check is a playbook plan, not a shipped pack test."),
+    ("E24", "feature", "what-changed", "What Changed",
+     "The playbook moved: four new guides, nine revised, 21 packs, one launcher.", None),
+    ("B01", "product", "beautiful-android", "Beautiful Android",
+     "21 detekt rules and a zero-issue budget.", None),
+    ("B02", "product", "beautiful-cli", "Beautiful CLI",
+     "The core cannot import terminal, fs or process; 14 pinned rule families.", None),
+    ("B03", "product", "beautiful-cli-rust", "Beautiful CLI Rust",
+     "11 scanner rules; no production panic, exit-code table.", None),
+    ("B04", "product", "beautiful-desktop-gpui", "Beautiful Desktop GPUI",
+     "12 rules; UI thread free, keychain, signed updates.", None),
+    ("B05", "product", "beautiful-devops", "Beautiful DevOps",
+     "10 policy rules; deny by default.", None),
+    ("B06", "product", "beautiful-devops-cli", "Beautiful DevOps CLI",
+     "10 rules; OIDC publishing, no npm token.", None),
+    ("B07", "product", "beautiful-devops-extension", "Beautiful DevOps Extension",
+     "10 rules; separate channels, deterministic bundle.", None),
+    ("B08", "product", "beautiful-devops-frontend", "Beautiful DevOps Frontend",
+     "9 rules; immutable hashed assets, strict CSP.",
+     "Gate self-test red at HEAD: version-skew-retained fires on its passing fixture and two rules lack fixtures. Never claim proven."),
+    ("B09", "product", "beautiful-devops-mobile", "Beautiful DevOps Mobile",
+     "6 rules; signing custody, staged rollout.", None),
+    ("B10", "product", "beautiful-electron", "Beautiful Electron",
+     "15 rule families; the renderer never imports Node or Electron.", None),
+    ("B11", "product", "beautiful-extension", "Beautiful Extension",
+     "15 rule families; the domain never touches chrome.", None),
+    ("B12", "product", "beautiful-go", "Beautiful Go",
+     "10 linters; depguard architecture law.", None),
+    ("B13", "product", "beautiful-ios", "Beautiful iOS",
+     "9 opt-in SwiftLint rules; no force unwrap.", None),
+    ("B14", "product", "beautiful-j2ee", "Beautiful J2EE",
+     "22 Checkstyle modules plus SpotBugs.", None),
+    ("B15", "product", "beautiful-mcp", "Beautiful MCP",
+     "31 clippy lints; no ambient authority, plan-hash approval.", None),
+    ("B16", "product", "beautiful-nodejs", "Beautiful Node.js",
+     "12 families; an I/O wall around the domain.", None),
+    ("B17", "product", "beautiful-python", "Beautiful Python",
+     "Two active import contracts plus one dormant skeleton; 19 ruff rules.",
+     "slice-independence is commented out at HEAD; say two active plus one dormant."),
+    ("B18", "product", "beautiful-qt", "Beautiful Qt",
+     "6 clang-tidy families; warnings as errors.", None),
+    ("B19", "product", "beautiful-react", "Beautiful React",
+     "15 families; the View never imports the SDK, token colors, declarative charts.", None),
+    ("B20", "product", "beautiful-react-native", "Beautiful React Native",
+     "14 families; View/ViewModel/SDK walls.", None),
+    ("B21", "product", "beautiful-rust", "Beautiful Rust",
+     "31 clippy lints; unwrap is a warning and every suppression explains itself.", None),
+]
+
+
+def _plan_project(conn, args):
+    slug = getattr(args, "project", None)
+    if not slug:
+        rows = conn.execute("SELECT slug FROM projects ORDER BY slug").fetchall()
+        if len(rows) != 1:
+            raise SystemExit("registry: pass --project (more than one project in the database)")
+        slug = rows[0]["slug"]
+    row = conn.execute("SELECT * FROM projects WHERE slug=?", (slug,)).fetchone()
+    if not row:
+        raise SystemExit(f"registry: unknown project '{slug}'")
+    return row
+
+
+def _film_status_for_plan(conn, code):
+    prefix = f"series-pilot-{code.lower()}-" if code in ("E24", "B01") else f"series-s3-{code.lower()}-"
+    films = conn.execute("SELECT status FROM films WHERE slug LIKE ?", (prefix + "%",)).fetchall()
+    if films and all(f["status"] == "shipped" for f in films):
+        return "delivered"
+    if films:
+        return "in_progress"
+    return "planned"
+
+
+def cmd_plan(conn, args):
+    prow = _plan_project(conn, args)
+    season = getattr(args, "season", None) or "season-3"
+    if args.plan_cmd == "list":
+        where, params = "project_id=? AND season=?", [prow["id"], season]
+        if getattr(args, "track", None):
+            where += " AND track=?"
+            params.append(args.track)
+        if getattr(args, "status", None):
+            where += " AND status=?"
+            params.append(args.status)
+        rows = conn.execute(
+            f"SELECT code, track, status, min_seconds, max_seconds, title FROM plan_episodes WHERE {where} ORDER BY track DESC, code",
+            params,
+        ).fetchall()
+        for r in rows:
+            print(f"{r['code']:<4} {r['track']:<8} {r['status']:<12} {r['min_seconds']}-{r['max_seconds']}s  {r['title']}")
+        return
+    if args.plan_cmd == "seed":
+        inserted = 0
+        for code, track, slug, title, promise, notes in SEASON3_PLAN:
+            existing = conn.execute(
+                "SELECT id FROM plan_episodes WHERE project_id=? AND season=? AND code=?",
+                (prow["id"], season, code)).fetchone()
+            if existing:
+                continue
+            beats = FEATURE_BEATS if track == "feature" else PRODUCT_BEATS
+            beats = [{**b, "words": [round(seconds * 140 / 60) for seconds in b["seconds"]]} for b in beats]
+            seconds = [60, 180] if track == "feature" else [300, 420]
+            words = [round(seconds[0] * 140 / 60), round(seconds[1] * 140 / 60)]
+            conn.execute(
+                """INSERT INTO plan_episodes (project_id, season, code, track, slug, title, promise,
+                     min_seconds, max_seconds, word_min, word_max, beats_json, sources_json,
+                     status, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (prow["id"], season, code, track, slug, title, promise, seconds[0], seconds[1],
+                 words[0], words[1], json.dumps(beats, ensure_ascii=False),
+                 json.dumps([{"file": "series-work/season-3/reuse.md", "section": code},
+                             {"file": "series-work/season-3/product-sources.md", "section": code}]),
+                 _film_status_for_plan(conn, code), now()),
+            )
+            inserted += 1
+        print(f"plan {season}: {inserted} episode(s) inserted")
+        return
+    code = args.code
+    existing = conn.execute(
+        "SELECT * FROM plan_episodes WHERE project_id=? AND season=? AND code=?",
+        (prow["id"], season, code)).fetchone()
+    if args.plan_cmd == "get":
+        if not existing:
+            raise SystemExit(f"registry: no plan episode {season}/{code}")
+        print(json.dumps(dict(existing), ensure_ascii=False, indent=1))
+        return
+    if args.plan_cmd == "status":
+        if not existing:
+            raise SystemExit(f"registry: no plan episode {season}/{code}")
+        conn.execute("UPDATE plan_episodes SET status=?, updated_at=? WHERE id=?",
+                     (args.status, now(), existing["id"]))
+        print(f"plan {season}/{code} -> {args.status}")
+        return
+    # set
+    def read_json(value):
+        if value is None:
+            return None
+        path = Path(value).expanduser()
+        raw = path.read_text() if path.exists() else value
+        json.loads(raw)
+        return raw
+
+    def pick(attr, column, default=None):
+        value = getattr(args, attr, None)
+        if value is not None:
+            return value
+        return existing[column] if existing else default
+
+    values = {
+        "track": pick("track", "track", "feature"),
+        "slug": pick("slug", "slug"),
+        "title": pick("title", "title"),
+        "promise": pick("promise", "promise"),
+        "min_seconds": pick("min_seconds", "min_seconds"),
+        "max_seconds": pick("max_seconds", "max_seconds"),
+        "word_min": pick("word_min", "word_min"),
+        "word_max": pick("word_max", "word_max"),
+        "beats": read_json(args.beats) if args.beats else (existing["beats_json"] if existing else None),
+        "sources": read_json(args.sources) if args.sources else (existing["sources_json"] if existing else None),
+        "status": pick("status", "status", "planned"),
+        "batch": pick("batch", "batch"),
+        "notes": pick("notes", "notes"),
+    }
+    if existing:
+        conn.execute(
+            """UPDATE plan_episodes SET track=?, slug=?, title=?, promise=?, min_seconds=?, max_seconds=?,
+                 word_min=?, word_max=?, beats_json=?, sources_json=?, status=?, batch=?, notes=?, updated_at=?
+               WHERE id=?""",
+            (values["track"], values["slug"], values["title"], values["promise"], values["min_seconds"],
+             values["max_seconds"], values["word_min"], values["word_max"], values["beats"], values["sources"],
+             values["status"], values["batch"], values["notes"], now(), existing["id"]),
+        )
+    else:
+        conn.execute(
+            """INSERT INTO plan_episodes (project_id, season, code, track, slug, title, promise,
+                 min_seconds, max_seconds, word_min, word_max, beats_json, sources_json, status, batch, notes, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (prow["id"], season, code, values["track"], values["slug"], values["title"], values["promise"],
+             values["min_seconds"], values["max_seconds"], values["word_min"], values["word_max"],
+             values["beats"], values["sources"], values["status"], values["batch"], values["notes"], now()),
+        )
+    print(f"plan {season}/{code} saved")
+
+
 def self_test():
     import tempfile
     with tempfile.TemporaryDirectory() as tmp:
@@ -961,6 +1191,11 @@ def self_test():
         imported, changed = _doc_import(conn, film, row["id"])
         assert (imported, changed) == (3, 3), (imported, changed)
         assert conn.execute("SELECT count(*) FROM current_schemas").fetchone()[0] >= 5
+        cmd_plan(conn, argparse.Namespace(plan_cmd="seed", project="demo", season="season-3"))
+        assert conn.execute("SELECT count(*) FROM plan_episodes").fetchone()[0] == 26
+        cmd_plan(conn, argparse.Namespace(plan_cmd="status", project="demo",
+                                          season="season-3", code="E20", status="in_progress"))
+        assert conn.execute("SELECT status FROM plan_episodes WHERE code='E20'").fetchone()[0] == "in_progress"
         story_v1 = current_doc(conn, row["id"], "storyboard")
         assert story_v1["version"] == 1
         v2, new = doc_put_raw(conn, row["id"], "storyboard",
@@ -1094,6 +1329,44 @@ def build_parser():
     bk = sub.add_parser("backup")
     bk.add_argument("--to", help="destination file (default: NEXT TO THE DB, registry.db.bak-TIMESTAMP)")
 
+    plan = sub.add_parser("plan")
+    psub = plan.add_subparsers(dest="plan_cmd", required=True)
+    pl = psub.add_parser("list")
+    pl.add_argument("--project")
+    pl.add_argument("--season")
+    pl.add_argument("--track", choices=["feature", "product"])
+    pl.add_argument("--status")
+    pl.add_argument("--json", action="store_true")
+    pg = psub.add_parser("get")
+    pg.add_argument("code")
+    pg.add_argument("--project")
+    pg.add_argument("--season")
+    ps = psub.add_parser("set")
+    ps.add_argument("code")
+    ps.add_argument("--project")
+    ps.add_argument("--season")
+    ps.add_argument("--track", choices=["feature", "product"])
+    ps.add_argument("--slug")
+    ps.add_argument("--title")
+    ps.add_argument("--promise")
+    ps.add_argument("--min", dest="min_seconds", type=int)
+    ps.add_argument("--max", dest="max_seconds", type=int)
+    ps.add_argument("--word-min", dest="word_min", type=int)
+    ps.add_argument("--word-max", dest="word_max", type=int)
+    ps.add_argument("--beats")
+    ps.add_argument("--sources")
+    ps.add_argument("--status")
+    ps.add_argument("--batch", type=int)
+    ps.add_argument("--notes")
+    pst = psub.add_parser("status")
+    pst.add_argument("code")
+    pst.add_argument("--project")
+    pst.add_argument("--season")
+    pst.add_argument("--status", required=True)
+    psd = psub.add_parser("seed")
+    psd.add_argument("--project")
+    psd.add_argument("--season")
+
     sub.add_parser("self-test")
     return p
 
@@ -1119,6 +1392,7 @@ def main():
         "doc": cmd_doc,
         "schema": cmd_schema,
         "setup": cmd_setup,
+        "plan": cmd_plan,
         "backup": cmd_backup,
     }[args.cmd]
     if args.cmd == "backup":
