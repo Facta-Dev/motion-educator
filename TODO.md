@@ -86,14 +86,16 @@ Remaining:
 
 ## P1 — Types and API
 
-- [ ] **JSDoc typedefs** for `Shot`, `Storyboard`, `CueSheet`, `VoicePlan`
-  and the `createFilm()` return value in `kit/engine/motion.js`; enable
-  `// @ts-check` on the engine modules or add `kit/types.d.ts`.
+- [x] **JSDoc typedefs** for `Shot`, `Storyboard`, `CueSheet`, `VoicePlan`
+  and the `createFilm()` return value in `kit/engine/motion.js`; `store.mjs`
+  annotates every exported reader/writer.
 - [ ] **Optional `tsc --noEmit`** in CI (no build, no emit): type-check the
-  `.mjs` with `checkJs` against the JSDoc.
-- [ ] **Document `createFilm()`** in `references/engine.md`: `scene`, `typeIn`,
-  `split`, `each`, `finish`, and the seekability rules (no wall clock, no
-  CSS animation, no rAF, state objects drawn in `each`).
+  `.mjs` with `checkJs` against the JSDoc. Skipped: the repo has no TypeScript
+  compiler and adding one is a new dependency; the typedefs are documentation
+  until a check is installed.
+- [x] **Document `createFilm()`** in `references/engine.md`: the helper table
+  and "Rules that keep a film seekable" already cover `scene`, `typeIn`,
+  `split`, `each`, `finish` and the no-clock/no-CSS-animation/no-rAF rule.
 
 ## P1 — Godfiles and cohesion
 

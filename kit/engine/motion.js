@@ -21,6 +21,183 @@ const hex = (value) => {
   return { r: ((n >> 16) & 255) / 255, g: ((n >> 8) & 255) / 255, b: (n & 255) / 255 };
 };
 
+/**
+ * @typedef {"type"|"object3d"|"diagram"|"chart"|"macro"|"wide"|"ui"|"compare"|"recap"|"endcard"} ShotType
+ */
+
+/**
+ * A thing sketched in a storyboard frame: the first key names the kind,
+ * the rest are its options (kit/tools/sketch.mjs).
+ * @typedef {Record<string, any>} DrawnThing
+ */
+
+/**
+ * @typedef {Object} Frame
+ * @property {number} at            Where in the shot, 0 (its start) to 1 (its end).
+ * @property {string} note          What the frame shows, in words.
+ * @property {DrawnThing[]} draw    The things drawn, in order.
+ * @property {string} [from]        The drawing this frame is traced from.
+ */
+
+/**
+ * @typedef {Object} Fact
+ * @property {string} id
+ * @property {string} claim
+ * @property {string} source
+ */
+
+/**
+ * @typedef {Object} Act
+ * @property {string} id
+ * @property {string} title
+ * @property {string} goal
+ * @property {boolean} [rail]       false hides the act from the chapter rail.
+ */
+
+/**
+ * @typedef {Object} Model
+ * @property {string} name
+ * @property {string} [variant]
+ * @property {string} [reference]
+ * @property {string[]} [blueprints]
+ * @property {string[]} [photos]
+ * @property {string} [looks]
+ * @property {string} [scale]
+ * @property {string[]} [parts]
+ * @property {string[]} [notShown]
+ */
+
+/**
+ * A shot: one picture held for a stretch of the film.
+ * @typedef {Object} Shot
+ * @property {string} id
+ * @property {ShotType} type
+ * @property {string} act
+ * @property {number} start         Seconds from the film's start.
+ * @property {number} end           Seconds from the film's start.
+ * @property {number} [dur]         end - start, filled in by createFilm.
+ * @property {string} [teaches]
+ * @property {string} [screen]
+ * @property {string} [motion]
+ * @property {string} [transition]
+ * @property {string} [sound]
+ * @property {string} [check]
+ * @property {string} [carries]
+ * @property {string} [camera]
+ * @property {string} [voice]       This shot's part of the narration.
+ * @property {string|false} [caption] The key phrase; false keeps a voiced line off screen.
+ * @property {string[]} [facts]     Fact ids the shot cites.
+ * @property {Frame[]} [frames]
+ * @property {string[]} [keys]      Words the frame caption marks.
+ * @property {number} [hold]        Extra silence after a spoken line.
+ */
+
+/**
+ * The storyboard document (kind "storyboard").
+ * @typedef {Object} Storyboard
+ * @property {string} title
+ * @property {string} [question]
+ * @property {string} [audience]
+ * @property {string} [promise]
+ * @property {string} [language]
+ * @property {number} duration
+ * @property {number} [fps]
+ * @property {string} [format]      "1920x1080" or "1080x1920".
+ * @property {number} [standard]
+ * @property {string} [template]
+ * @property {"virtual"|"real"} [clock]
+ * @property {number} [seed]
+ * @property {Record<string, any>} [look]
+ * @property {Record<string, any>} [music]
+ * @property {Record<string, any>} [voice]
+ * @property {"pill"|"pop"|"frame"} [captions]
+ * @property {boolean} [subtitles]
+ * @property {Record<string, string>} [loop]
+ * @property {Fact[]} [facts]
+ * @property {Act[]} [acts]
+ * @property {Model[]} [models]
+ * @property {Shot[]} [shots]
+ */
+
+/**
+ * The cue sheet document (kind "cues"): sound events against film time.
+ * @typedef {Object} CueSheet
+ * @property {{t:number, file:string, db?:number, align?:"peak"|"end"|"start"}[]} events
+ * @property {{file:string, start?:number, lufs?:number}} [music]
+ */
+
+/**
+ * One line of the take, in the take's own time.
+ * @typedef {Object} VoiceLine
+ * @property {string} text
+ * @property {number} from
+ * @property {number} to
+ * @property {[number, number, string][]} words
+ */
+
+/**
+ * The voice document (kind "voice"): the take, the aligned words and the cut.
+ * @typedef {Object} VoicePlan
+ * @property {number} version
+ * @property {Record<string, any>|null} [voice]
+ * @property {string} [sha]
+ * @property {string} [source]
+ * @property {{file:string, duration:number}} [take]
+ * @property {number|null} [agreement]
+ * @property {string[]} [missed]
+ * @property {Record<string, VoiceLine>} [lines]
+ * @property {{from:number, to:number, at:number}[]} [pieces]
+ * @property {Record<string, {from:number, to:number, words:[number, number, string][]}>} [film]
+ * @property {number} [duration]
+ * @property {boolean} [invalidated]
+ * @property {string} [provider]
+ * @property {boolean} [estimated]
+ */
+
+/**
+ * What createFilm() resolves to: the paused timeline, the shot map and the
+ * helpers a film.js draws with. Everything is drawn from `tl`'s time.
+ * @typedef {Object} Film
+ * @property {any} gsap
+ * @property {any} tl
+ * @property {(sel:any)=>any} $
+ * @property {(sel:any)=>any[]} $$
+ * @property {number} W
+ * @property {number} H
+ * @property {boolean} portrait
+ * @property {Record<string, VoiceLine & {exact?:boolean}>} voiced
+ * @property {boolean} narrated
+ * @property {Record<string, any>} look
+ * @property {(t:number)=>number} held
+ * @property {Record<string, number>} stage
+ * @property {Record<string, Shot & {dur:number}>} shots
+ * @property {number} duration
+ * @property {(job:(t:number)=>void)=>void} each
+ * @property {(sel:any, at:number, d?:number)=>void} show
+ * @property {(sel:any, at:number, d?:number)=>void} hide
+ * @property {(sel:any, start:number, end:number, options?:{fadeIn?:number, fadeOut?:number})=>void} scene
+ * @property {(sel:any, at:number, vars?:Record<string, any>)=>void} land
+ * @property {(sel:any, at:number, vars?:Record<string, any>)=>void} pop
+ * @property {(sel:any)=>HTMLElement[]} split
+ * @property {(chars:any, at:number, vars?:Record<string, any>)=>void} typeIn
+ * @property {(chars:any, at:number, vars?:Record<string, any>)=>void} typeOut
+ * @property {(sel:any, at:number, d?:number)=>void} sheen
+ * @property {(sel:any)=>(at:number, d:number, x:number, y:number)=>void} motionBlur
+ * @property {(at:number, strength?:number, ring?:number)=>void} hit
+ * @property {(from:any, to:any, at:number, options?:{vertical?:boolean, blur?:(at:number,d:number,x:number,y:number)=>void})=>void} whip
+ * @property {(vars:Record<string, any>, at:number, d?:number, ease?:string)=>void} light
+ * @property {(colour:string, at:number, d?:number)=>void} tintTo
+ * @property {(sel:any, at:number, d?:number, ease?:string)=>void} draw
+ * @property {(sel:any, from:number, to:number, at:number, d?:number, format?:(v:number)=>string)=>void} count
+ * @property {(options?:Record<string, any>)=>void} captions
+ * @property {(options?:{from?:number, until?:number})=>void} chapters
+ * @property {()=>void} finish
+ */
+
+/**
+ * @param {{storyboard?: Storyboard, duration?: number, tint?: string}} [options]
+ * @returns {Promise<Film>}
+ */
 export async function createFilm({ storyboard, duration = storyboard?.duration, tint } = {}) {
   const gsap = window.gsap;
   const $ = (sel) => (typeof sel === "string" ? document.querySelector(sel) : sel);

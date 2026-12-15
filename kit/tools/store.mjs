@@ -10,6 +10,13 @@ import { fileURLToPath } from "node:url";
 const kit = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const registry = join(kit, "tools", "registry.py");
 
+/** @typedef {"storyboard"|"cues"|"voice"|"words"|"take"} DocumentKind */
+/** @typedef {{version:number|null, file:boolean}} PutResult */
+/** @typedef {{ok:boolean, errors:string[]}} Validation */
+/** @typedef {{version:number, sha:string}} DocMeta */
+/** @typedef {import("../engine/motion.js").Storyboard | import("../engine/motion.js").CueSheet | import("../engine/motion.js").VoicePlan | Record<string, any>} Document */
+
+/** @type {Record<DocumentKind, string>} */
 export const DOC_FILES = {
   storyboard: "storyboard.json",
   cues: "cues.json",
@@ -33,6 +40,13 @@ function call(args, input, film) {
   return spawnSync("python3", [registry, ...dbArgs(film), ...args], { input, encoding: "utf8" });
 }
 
+/**
+ * The current document: the registry first, the compatibility file when the
+ * film does not belong to a project.
+ * @param {string} film
+ * @param {DocumentKind} kind
+ * @returns {Document | null}
+ */
 export function getDoc(film, kind) {
   const result = call(["doc", "get", film, kind], null, film);
   if (result.status === 0 && result.stdout.trim()) return JSON.parse(result.stdout);
@@ -41,6 +55,11 @@ export function getDoc(film, kind) {
   return null;
 }
 
+/**
+ * @param {string} film
+ * @param {DocumentKind} kind
+ * @returns {DocMeta | null}
+ */
 export function getDocMeta(film, kind) {
   const result = call(["doc", "list", film], null, film);
   if (result.status !== 0) return null;
@@ -50,6 +69,15 @@ export function getDocMeta(film, kind) {
   return { version: Number(version.replace("v", "")), sha };
 }
 
+/**
+ * Write a document. A schema or version rejection throws; a film outside any
+ * project falls back to its compatibility file.
+ * @param {string} film
+ * @param {DocumentKind} kind
+ * @param {Document} body
+ * @param {{expect?:number, note?:string}} [options]
+ * @returns {PutResult}
+ */
 export function putDoc(film, kind, body, { expect, note } = {}) {
   const raw = `${JSON.stringify(body, null, 2)}\n`;
   const args = ["doc", "put", film, kind];
@@ -77,24 +105,45 @@ export function putDoc(film, kind, body, { expect, note } = {}) {
 
 // Validate a document body against the current schema in SQLite. The schema
 // body lives in the database; no schema file is read here.
+/**
+ * @param {string} film
+ * @param {DocumentKind} kind
+ * @param {Document} body
+ * @returns {Validation}
+ */
 export function validateDoc(film, kind, body) {
   const result = call(["schema", "validate", kind], `${JSON.stringify(body)}\n`, film);
   if (result.status === 0) return { ok: true, errors: [] };
   return { ok: false, errors: (result.stderr || result.stdout || "validation failed").trim().split("\n").filter(Boolean) };
 }
 
+/**
+ * @param {string} film
+ * @param {string} [project]
+ * @returns {import("node:child_process").SpawnSyncReturns<string>}
+ */
 export function syncFilm(film, project) {
   const args = ["film", "sync", film];
   if (project) args.push("--project", project);
   return call(args, null, film);
 }
 
+/**
+ * @param {string} film
+ * @param {string} [project]
+ * @returns {import("node:child_process").SpawnSyncReturns<string>}
+ */
 export function importDocs(film, project) {
   const args = ["doc", "import", film];
   if (project) args.push("--project", project);
   return call(args, null, film);
 }
 
+/**
+ * @param {string} film
+ * @param {string} [project]
+ * @returns {import("node:child_process").SpawnSyncReturns<string>}
+ */
 export function exportDocs(film, project) {
   const args = ["doc", "export", film];
   if (project) args.push("--project", project);
