@@ -272,7 +272,7 @@ FARM_URL=https://your-host/farm FARM_TOKEN=... node kit/tools/farm.mjs films/moo
 | [`kit/engine/stage3d.js`](kit/engine/stage3d.js) | the 3D layer: a directed camera, depth of field, soft shadows, pinned labels, exploded views, cutaways |
 | [`kit/engine/parts3d.js`](kit/engine/parts3d.js) | materials with real surface and ready-made parts: boards, chips, drivers, mics, screws, a desk set |
 | [`kit/tools/anatomy.mjs`](kit/tools/anatomy.mjs), [`kit/engine/body3d.js`](kit/engine/body3d.js) | real human anatomy (BodyParts3D): bones, muscles, skin; joints that bend, muscles that flex, skin that turns to glass |
-| [`kit/engine/tissue3d.js`](kit/engine/tissue3d.js) | skeletal muscle from the whole muscle down to its molecules, at measured sizes |
+| [`kit/engine/tissue3d.js`](kit/engine/tissue3d.js) | skeletal muscle from the whole muscle down to its molecules, at measured sizes; the index of `kit/engine/tissue/` (topology, geometry, materials, levels) |
 | [`kit/engine/look.js`](kit/engine/look.js), [`backdrops.js`](kit/engine/backdrops.js) | the visual template applied before the first frame, held time for stepped looks, and the non-graphite stages |
 | [`kit/engine/ink.js`](kit/engine/ink.js) | drawn looks: lines drawn on stroke by stroke, boiling, lettering written on, marker, chalk, wash, halftone, neon, cut paper |
 | [`kit/engine/clay.js`](kit/engine/clay.js) | claymation: a tabletop set, plasticine with fingerprints, the stop-motion boil, rolled ropes, paper flags |
@@ -299,6 +299,44 @@ motion-educator/
 
 </details>
 
+## Repository layout
+
+```
+motion-educator/
+├── SKILL.md              the skill: what never bends, and the workflow
+├── references/           teaching, storyboard, look, detail and camera, engine, motion, narration, voice, sound, review
+├── kit/                  the engine and its tools (copied into each workspace)
+│   ├── engine/           motion.js facade, stage/3D/parts, tissue/, look, clock
+│   ├── tools/            registry, store, gate, render, make, check, social, tests
+│   ├── audio/            voice, timeline, music, mix, foley, vertex
+│   └── scaffold/         the files new.mjs starts a film from
+├── templates/            visual templates: lines, settings, type and golden stills
+├── examples/             finished films with their storyboards, source and cue sheets
+├── docs/                 architecture.md, contracts.md, registry.md, media/
+├── TODO.md               the improvement loop and what is left
+└── THIRD_PARTY_NOTICES.md
+```
+
+A film's *documents* (`storyboard`, `cues`, `voice`, `words`, `take`) live in
+SQLite, not necessarily in the film folder; `docs/architecture.md` shows the
+layers and `docs/contracts.md` the document shapes and commands.
+
+## Modifying the kit
+
+| Change | Start here |
+| --- | --- |
+| a gate rule | `kit/tools/storyboard-gate.mjs`, with a fixture in `kit/tools/test_gate.mjs` |
+| what invalidates a rendered segment | `kit/tools/cache.mjs`, with `test_cache.mjs` |
+| the cut from a take | `kit/audio/timeline.mjs`, with `test_timeline.mjs` |
+| a document shape | `registry.py schema put KIND --file schema.json`, then `doc validate` |
+| a helper a film calls | `kit/engine/motion.js` (keep it a facade; put groups in `kit/engine/scene/`) |
+| a template's look | `templates/<key>/template.json`, `look.css`, golden stills, then `lookmatch.mjs` |
+| a CLI flag | the tool's usage comment; the shared reader is `kit/tools/cli.mjs` |
+
+After any change: `npm run test:unit`, then `npm test` (the smoke render), and
+for an engine or look change compare stills with `lookmatch.mjs`. The working
+list, priorities and definition of done are in [`TODO.md`](TODO.md).
+
 ## Docs
 
 | When you are… | Read |
@@ -313,6 +351,9 @@ motion-educator/
 | choosing a voice, performing the take, cutting to it | [`references/voice.md`](references/voice.md) |
 | choosing music and placing sounds | [`references/sound.md`](references/sound.md) |
 | checking a render and briefing a reviewer | [`references/review.md`](references/review.md) |
+| understanding the layers, the cache and the files | [`docs/architecture.md`](docs/architecture.md) |
+| the document kinds, schemas and commands | [`docs/contracts.md`](docs/contracts.md), [`docs/registry.md`](docs/registry.md) |
+| the licences and credits | [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) |
 
 ## Limitations
 

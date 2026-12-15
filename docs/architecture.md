@@ -1,0 +1,165 @@
+# Architecture
+
+The kit is four layers with one contract between them: the film's documents in
+SQLite. Nothing downstream invents a time or a word; every layer reads the
+same document.
+
+```
+documents (SQLite)  ->  engine (browser)  ->  renderer (Playwright/FFmpeg)
+        ^                                          |
+        |                                          v
+   tools + audio  <----------------------------  out/ (media)
+```
+
+## 1. Documents: the data layer
+
+`.motion/registry.db` (project) or `~/.motion-educator/registry.db` holds:
+
+- `documents` — append-only versions of `storyboard`, `cues`, `voice`,
+  `words` and `take`, with `current_documents` pointing at the newest;
+- `schemas` + `current_schemas` — one versioned JSON schema per kind,
+  including `template` for `templates/<key>/template.json`;
+- portfolio tables (`projects`, `films`, `reviews`, `deliveries`, `runs`).
+
+`kit/tools/registry.py` is the only writer. Every command runs in one
+transaction; document writes use `BEGIN IMMEDIATE` and `--expect-version` as
+an optimistic lock. `doc put` validates against the current schema before it
+writes. `kit/tools/store.mjs` is the JavaScript reader
+(`getDoc`/`getDocMeta`/`putDoc`/`validateDoc`); `mix.py` uses the same lookup.
+A film outside any project still falls back to its JSON file, which is what
+lets the smoke test and a freshly scaffolded film work before registration.
+
+Compatibility exports are not sources: `doc export` writes one when an
+external tool needs a file, and delivery scripts call
+`series-work/registry_doc.export_all()`.
+
+## 2. Engine: the browser layer
+
+`kit/engine/motion.js` is the facade. `createFilm({ storyboard })`:
+
+1. applies the visual template (`look.js`: stage, type, palette, stepped
+   frame rate) before anything is drawn;
+2. waits for `document.fonts.ready`;
+3. builds one paused GSAP timeline, `tl`;
+4. returns the shot map (`shots[id] = { ...shot, dur }`), the frame size, the
+   stage light, the caption/chapter builders and `each()`.
+
+One paused timeline is the only clock. `window.__seek(t)` sets `tl.time(t)`
+and draws a frame: every `each()` job runs with that time, the backdrop
+renders, then the after-jobs (caption plate luminance) run. `render.mjs`
+seeks frame by frame in time order, so a frame never depends on the order in
+which frames were drawn.
+
+Rules that keep a film seekable (enforced by review, checked by the gate):
+
+- no wall clock, `setTimeout`, `requestAnimationFrame`, CSS animation or
+  unseeded `Math.random` (the injected clock seeds it and can virtualise all
+  of those);
+- anything GSAP cannot tween exactly keeps its value in a plain state object
+  and draws it in `film.each()`;
+- `fromTo()` on a property an earlier tween animates passes
+  `immediateRender: false`;
+- assets load before `film.finish()`.
+
+3D is `stage3d.js` (renderer, studio light, directed camera, pins, cutaways),
+`parts3d.js` (materials, primitives, ready-made parts) and `tissue3d.js`
+(the scale ladder, split into `tissue/topology.js`, `geometry.js`,
+`materials.js`, `levels.js`). `body3d.js` loads a BodyParts3D `.glb` and
+poses it at joints. `look.js` owns the template palette and the stepped time.
+
+## 3. Pipeline: the tools layer
+
+```
+new.mjs        scaffold a workspace/film, register it, import its documents
+storyboard.mjs gate + board (storyboard-gate.mjs is the pure rule set)
+make.mjs       storyboard -> voice -> render -> mix -> check -> share -> social
+render.mjs     Playwright seeks tl; FFmpeg encodes 4 s segments
+check.mjs      contact sheets, loop seam, frozen time, loudness, lookmatch
+social.mjs     posts/calendar from the same storyboard
+lookmatch.mjs  a still's palette/line/grain against the template's golden
+```
+
+`new.mjs` copies `kit/` and `templates/` into the workspace, so a film's pages
+load the engine from the workspace (`../../kit/...`). `render.mjs` finds that
+workspace by walking up for `kit/engine/motion.js`, serves the film over a
+local HTTP server, and answers `/storyboard.json` and `/voice/voice.json`
+from the documents.
+
+Shared plumbing: `store.mjs` (documents), `cache.mjs` (segment key),
+`template.mjs` (template lookup + schema check), `cli.mjs` (flags and the
+positional film), `test_registry.py` / `test_*.mjs` (unit tests).
+
+## 4. Audio: the sound layer
+
+`kit/audio/voice.mjs` performs one take (`--script` for a person or a speech
+connector, `--generate` for ElevenLabs/Vertex) and aligns the heard words to
+the written ones (`timeline.mjs` does the cut arithmetic as pure functions).
+`--retime` writes the shot times into the storyboard document and the cut
+into the voice document. `mix.py` reads the `cues` and `storyboard` documents,
+lays music, effects and voice at measured levels, and writes the mixed film.
+`music.mjs` composes a bed; `foley.py` helps place effects.
+
+## The 4-second segment cache
+
+`render.mjs` cuts the picture into 4-second segments (`--segment`), each its
+own MP4 that starts on a keyframe. The source fingerprint (`cache.mjs`) hashes:
+
+- every file in the film folder except `out/`, `storyboard/`,
+  `node_modules/`, `cues.*`, `storyboard.json`, `storyboard.html`, `.mp3`,
+  `.wav`, `.py` and dotfiles;
+- `kit/engine/` and `kit/css/` in the workspace;
+- `templates/<key>/` when the storyboard names one;
+- the current `storyboard` document `{version, sha}` (or the fallback file);
+- the current `voice` document `{version, sha}`, because the cut moves the
+  captions;
+- `WxH@fps/segment` and `--raw`.
+
+Each finished segment writes `<segment>.sha` with that fingerprint, so an
+interrupted render resumes where it stopped. A whole-render `source-<fps>.sha`
+covers older renders. `--only 12-16` re-renders the touching segments and
+stamps the rest for the same source; `--force` ignores both. A change to the
+cue sheet or a delivery export costs no rendering.
+
+The final picture is the concatenation of the segment files, with the
+template's finishing pass (bloom and grain) applied before encoding.
+
+## A film's files
+
+```
+films/NAME/
+  index.html          page, import map, GSAP
+  film.js             createFilm(), scenes, timeline tweens
+  film.css            film-specific styling (tokens live in kit/css)
+  voice/take.mp3      the performed narration (audio, not a document)
+  social/             drafts from social.mjs
+  source/             delivery copies and review artifacts
+  out/                picture.mp4, segments/, stills/, sheets/, check.txt
+  storyboard.html     the board the gate writes
+```
+
+The `storyboard`, `cues`, `voice`, `words` and `take` JSON files are not part
+of the folder for a registered series film; they live in `.motion/registry.db`.
+A film outside a project may still keep them as its only store.
+
+## Determinism
+
+- The page clock is seeded; with `"clock": "virtual"` it also virtualises
+  timers, rAF, CSS/Web Animations, `<video>` and `Date`.
+- Fonts are awaited before the first frame.
+- Frames are captured as near-lossless JPEG over the DevTools protocol and
+  encoded with fixed `libx264` settings.
+- The segment key is a content hash, so the same inputs give the same
+  segments; `--stills` seeks in time order and applies the same finishing
+  pass.
+
+## Where to change what
+
+| Change | File |
+| --- | --- |
+| A gate rule | `kit/tools/storyboard-gate.mjs` (+ a fixture in `test_gate.mjs`) |
+| A segment input | `kit/tools/cache.mjs` (+ `test_cache.mjs`) |
+| The cut arithmetic | `kit/audio/timeline.mjs` (+ `test_timeline.mjs`) |
+| A document shape | `registry.py schema put KIND --file schema.json`, then `doc validate` |
+| A helper the film calls | `kit/engine/motion.js` (keep it a facade) |
+| A template's look | `templates/<key>/template.json` + `look.css` + golden stills (`lookmatch.mjs`) |
+| A CLI flag | the tool's own usage comment and `cli.mjs` |

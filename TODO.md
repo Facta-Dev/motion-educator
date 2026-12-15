@@ -133,13 +133,15 @@ Remaining:
 
 ## P2 — Documentation
 
-- [ ] `docs/architecture.md`: layers (data / engine / pipeline / audio), the
+- [x] `docs/architecture.md`: layers (data / engine / pipeline / audio), the
   single paused timeline, the 4-second segment cache, the file layout of a
   film, and where each tool sits.
-- [ ] `README.md`: add "Repository layout" and "Modifying the kit" sections;
-  link this TODO.
-- [ ] `THIRD_PARTY_NOTICES.md`: BodyParts3D (anatomy data), reanimate (MIT),
-  three.js, GSAP, fontsource fonts, Okabe-Ito palette.
+- [x] `README.md`: added "Repository layout" and "Modifying the kit" sections;
+  both link this TODO and the architecture/contracts docs.
+- [x] `THIRD_PARTY_NOTICES.md`: BodyParts3D (CC BY 4.0), reanimate (MIT),
+  three.js, GSAP (its own no-charge licence, not MIT), fontsource fonts
+  (OFL-1.1), Okabe-Ito (design reference only; no palette data bundled),
+  Mixkit, NASA and ElevenLabs, verified against the installed packages.
 - [ ] Document the fork relationship and upstream sync policy
   (`origin` Facta-Dev, `upstream` zeative) in `README.md`.
 
