@@ -274,3 +274,10 @@ test("numberTokens normalizes versions, dates and thousands", () => {
   assert.equal(claimHasNumber("three domains", "3"), true);
   assert.equal(claimHasNumber("no episode", "0"), true);
 });
+
+test("a screen note longer than the frame budget is a warning", () => {
+  const sb = base();
+  sb.shots[1].screen = "x".repeat(601);
+  const r = report(sb);
+  assert.ok(matches(r, /the "screen" description is 601 characters/), all(r).join("\n"));
+});

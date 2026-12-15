@@ -14,6 +14,41 @@ export function skipsFilmFile(name) {
 // css and template folders. `storyboard` and `voice` are { version, sha } from
 // the registry, or null when the film has no document (the file is then in
 // `files`). The voice cut changes when captions appear, so it is an input.
+// The components of the key, so --cache-report can say which one changed.
+export function componentHashes({ filmFiles = [], engineFiles = [], cssFiles = [], templateFiles = [], storyboard = null, voice = null, format, fps, segment = 4, raw = false }) {
+  const group = (files) => {
+    const hash = createHash("sha256");
+    for (const [name, content] of files) hash.update(name).update(content);
+    return hash.digest("hex");
+  };
+  return {
+    film: group(filmFiles),
+    engine: group(engineFiles),
+    css: group(cssFiles),
+    template: group(templateFiles),
+    storyboard: storyboard ? `${storyboard.version}:${storyboard.sha}` : "",
+    voice: voice ? `${voice.version}:${voice.sha}` : "",
+    settings: `${format}@${fps}/${segment}${raw ? "raw" : ""}`,
+  };
+}
+
+export function readComponents(text) {
+  const parts = {};
+  for (const line of String(text ?? "").split("\n")) {
+    const at = line.indexOf("=");
+    if (at > 0) parts[line.slice(0, at)] = line.slice(at + 1);
+  }
+  return parts;
+}
+
+export function writeComponents(components) {
+  return `${Object.entries(components).map(([key, value]) => `${key}=${value}`).join("\n")}\n`;
+}
+
+export function changedComponents(before, after) {
+  return Object.keys(after).filter((key) => before?.[key] !== after[key]);
+}
+
 export function sourceFingerprint({ files = [], storyboard = null, voice = null, format, fps, segment = 4, raw = false }) {
   const hash = createHash("sha256");
   for (const [name, content] of files) hash.update(name).update(content);

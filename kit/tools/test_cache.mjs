@@ -2,7 +2,7 @@
 //   node --test kit/tools/test_cache.mjs
 import test from "node:test";
 import assert from "node:assert/strict";
-import { skipsFilmFile, sourceFingerprint } from "./cache.mjs";
+import { changedComponents, componentHashes, readComponents, skipsFilmFile, sourceFingerprint, writeComponents } from "./cache.mjs";
 
 const base = {
   files: [
@@ -63,4 +63,24 @@ test("cues, exports and media are not picture inputs", () => {
   for (const name of ["index.html", "film.js", "film.css", "assets", "voice", "picture.png"]) {
     assert.ok(!skipsFilmFile(name), `${name} should be hashed`);
   }
+});
+
+test("component hashes name the input that changed", () => {
+  const groups = {
+    filmFiles: [["film.js", Buffer.from("film")]],
+    engineFiles: [["motion.js", Buffer.from("engine")]],
+    cssFiles: [["film.css", Buffer.from("css")]],
+    templateFiles: [],
+    storyboard: { version: 1, sha: "a" },
+    voice: { version: 1, sha: "v" },
+    format: "1920x1080",
+    fps: 60,
+    segment: 4,
+    raw: false,
+  };
+  const one = componentHashes(groups);
+  const two = componentHashes({ ...groups, engineFiles: [["motion.js", Buffer.from("engine v2")]] });
+  assert.deepEqual(changedComponents(one, two), ["engine"]);
+  assert.deepEqual(readComponents(writeComponents(one)), one);
+  assert.deepEqual(changedComponents(one, one), []);
 });

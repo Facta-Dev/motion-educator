@@ -4,7 +4,7 @@
 //
 // Exit code 1 when something a film needs is missing. Things marked "optional" only limit what you can do.
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -25,25 +25,38 @@ const run = (cmd, args) => {
 
 console.log("Motion Educator: environment check");
 const node = Number(process.versions.node.split(".")[0]);
-if (node >= 20) ok("Node", process.versions.node);
-else missing(`Node 20 or newer (this is ${process.versions.node})`, "install a current Node");
+if (node >= 22) ok("Node", process.versions.node);
+else missing(`Node 22 or newer (this is ${process.versions.node})`, "install Node 22+ (the kit's engines field requires it) from https://nodejs.org or your package manager");
 
 const ffmpeg = run("ffmpeg", ["-version"]);
 if (ffmpeg && run("ffprobe", ["-version"])) ok("FFmpeg", ffmpeg.split("\n")[0].replace("ffmpeg version ", "").split(" ")[0]);
 else missing("FFmpeg and ffprobe on PATH", "install FFmpeg (apt install ffmpeg, brew install ffmpeg)");
-if (ffmpeg && !/--enable-libx264/.test(ffmpeg)) missing("FFmpeg with libx264", "install an FFmpeg build that has the x264 encoder");
+if (ffmpeg && !/--enable-libx264/.test(ffmpeg)) missing("FFmpeg with libx264", "install an FFmpeg build that has the x264 encoder (brew install ffmpeg, apt install ffmpeg)");
+const encoders = ffmpeg ? (run("ffmpeg", ["-hide_banner", "-encoders"]) ?? "") : "";
+for (const [codec, label, fix] of [["libx264", "H.264", "brew install ffmpeg / apt install ffmpeg (a build with x264)"], ["aac", "AAC audio", "brew install ffmpeg / apt install ffmpeg (a build with the native AAC encoder)"], ["libmp3lame", "MP3 audio", "brew install ffmpeg / apt install ffmpeg (a build with LAME)"]]) {
+  if (ffmpeg && !new RegExp(`\\b${codec}\\b`).test(encoders)) missing(`FFmpeg encoder ${label} (${codec})`, fix);
+}
+const filters = ffmpeg ? (run("ffmpeg", ["-hide_banner", "-filters"]) ?? "") : "";
+if (ffmpeg && !/\bebur128\b/.test(filters)) missing("FFmpeg filter ebur128 (loudness)", "brew install ffmpeg / apt install ffmpeg (a build with ebur128)");
 
 const numpy = run("python3", ["-c", "import numpy; print(numpy.__version__)"]);
 if (numpy) ok("Python 3 with numpy", numpy);
-else missing("Python 3 with numpy (the sound mixer)", "pip install numpy");
+else missing("Python 3 with numpy (the sound mixer)", "python3 -m pip install numpy   (or: pip install numpy in the Python 3 that runs mix.py)");
 
-for (const pkg of ["gsap", "three", "@fontsource-variable/sora", "@fontsource-variable/inter", "@fontsource-variable/jetbrains-mono", "@fontsource/patrick-hand"]) {
-  if (!existsSync(join(workspace, "node_modules", pkg))) {
-    missing(`npm package ${pkg}`, `run "npm install" in ${workspace}`);
-    break;
+let packagesOk = true;
+try {
+  const pkg = JSON.parse(readFileSync(join(workspace, "package.json"), "utf8"));
+  for (const dep of Object.keys(pkg.dependencies ?? {}).sort()) {
+    if (!existsSync(join(workspace, "node_modules", dep))) {
+      packagesOk = false;
+      missing(`npm package ${dep}`, `run "npm install" in ${workspace}`);
+    }
   }
+} catch {
+  packagesOk = false;
+  missing("package.json in the workspace", "run new.mjs, or npm install in the workspace");
 }
-if (!failed || existsSync(join(workspace, "node_modules", "gsap"))) ok("npm packages", "gsap, three, fonts");
+if (packagesOk) ok("npm packages", "every dependency in package.json is installed, including the fonts");
 
 let chromium;
 try {

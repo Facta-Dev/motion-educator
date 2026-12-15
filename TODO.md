@@ -147,25 +147,32 @@ Remaining:
 
 ## P2 — Tooling and DX
 
-- [ ] `package.json`: add `version` (semver), `engines` (node >= 22), and the
-  `test:unit` script.
-- [ ] `doctor.mjs`: check FFmpeg version/codecs, Playwright Chromium, Python
-  `numpy`, and the font packages; print the exact fix command per failure.
-- [ ] `make.mjs --dry-run`: print the steps and the commands without running
-  them.
-- [ ] `render.mjs --cache-report`: say why each segment re-renders (which
-  input hash changed), instead of only reusing or rebuilding.
+- [x] `package.json`: `version` 1.0.0, `engines` node >= 22, and the
+  `test:unit` script (the lockfile root matches).
+- [x] `doctor.mjs`: Node 22, FFmpeg plus x264/AAC/MP3/ebur128, Playwright
+  Chromium/WebGL2, Python numpy, every package in `package.json` (fonts
+  included); each failure prints a fix command.
+- [x] `make.mjs --dry-run`: prints the seven steps and their exact commands
+  without syncing, importing or running anything.
+- [x] `render.mjs --cache-report`: reads `source-<fps>.meta` and prints, per
+  segment, reuse or the component that changed (`engine changed`, `--force`,
+  `segment file missing`, ...).
 - [ ] Consider content-addressed segment filenames (hash in the name) so a
-  stale segment cannot be reused after a partial render.
+  stale segment cannot be reused after a partial render. Not done: `list.txt`,
+  `--only`, the per-segment `.sha` and resume are all keyed by segment index;
+  hash names would need an index-to-file map and would orphan old segments.
+  The per-segment stamp already prevents a stale file from being reused.
 
 ## P2 — Quality gates
 
-- [ ] `check.mjs`: catch caption/pill overflow and clipped table cells by
-  measuring the rendered layout in Playwright at key shots, not only by eye.
-- [ ] `storyboard.mjs`: warn when a shot's `screen` text length exceeds the
-  frame budget (a cheap pre-render version of the overflow check).
-- [ ] Add a `--why` mode to the gate that prints the rule, the shot and the
-  measured value for every warning.
+- [x] `check.mjs`: `layout.mjs` seeks the page at 25% and 75% of every shot
+  and reports captions, panels, rows, cards and table cells that are clipped
+  (`scrollWidth/Height`) or outside the frame; check exits 1 on a finding.
+- [x] `storyboard.mjs`: warns when a `screen` note exceeds 600 characters
+  (480 in portrait), a cheap pre-render hint alongside the layout probe.
+- [x] Add a `--why` mode to the gate: every warning prints its rule, its
+  shot (or `storyboard`/`script`) and the shot's timings, text lengths and
+  frame count (or the document's facts/acts/frames/duration).
 
 ## P3 — Release hygiene
 

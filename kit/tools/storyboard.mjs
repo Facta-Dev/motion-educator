@@ -131,6 +131,17 @@ writeFileSync(join(film, "storyboard.html"), html);
 
 for (const line of errors) console.error(`error  ${line}`);
 for (const line of warns) console.warn(`warn   ${line}`);
+// --why: the rule, the shot and the document values behind every warning.
+if (has("--why")) {
+  console.log("why each warning fired:");
+  for (const line of warns) {
+    const shot = shots.find((candidate) => line.startsWith(`shot ${candidate.id}:`));
+    console.log(`  rule   ${line.replace(/^[^:]+: /, "")}`);
+    console.log(`  shot   ${shot?.id ?? line.split(":")[0]}`);
+    if (shot) console.log(`         at ${shot.start.toFixed(2)}-${shot.end.toFixed(2)} s · screen ${String(shot.screen ?? "").length} chars · caption ${String(shot.caption ?? "").length} · voice ${String(shot.voice ?? "").length} · ${(shot.frames ?? []).length} frames`);
+    else console.log(`         measured: ${facts.size} facts · ${acts.size} acts · ${frameCount} frames · ${sb.duration} s`);
+  }
+}
 console.log(`${shots.length} shots, ${frameCount} frames, ${sb.duration} s, ${errors.length} errors, ${warns.length} warnings -> ${join(film, "storyboard.html")}`);
 
 if (has("--png")) {

@@ -6,6 +6,7 @@
 //   node kit/tools/render.mjs films/NAME --stills 1,5.5     finished PNG stills at those seconds -> out/stills/
 //   node kit/tools/render.mjs films/NAME --serve            serve the film to watch it live in a browser (#play)
 //   --fps 30 halves the frames, --jobs 1 uses one browser, --raw skips the finishing pass, --dir writes elsewhere,
+//   --cache-report says why each segment re-renders (which input changed),
 //   --safe (stills only) shades the parts of the frame an app would cover.
 //   node kit/tools/render.mjs films/NAME --events          writes films/NAME/events.json: what the film logged in
 //   window.__events as it was built ({kind, at, end}: every line drawn, word written, ...), for cues.build.py
@@ -23,7 +24,7 @@ import { spawn } from "node:child_process";
 import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { getDoc, getDocMeta } from "./store.mjs";
-import { skipsFilmFile, sourceFingerprint } from "./cache.mjs";
+import { changedComponents, componentHashes, readComponents, skipsFilmFile, sourceFingerprint, writeComponents } from "./cache.mjs";
 import { readTemplate } from "./template.mjs";
 import { cli } from "./cli.mjs";
 import { createRequire } from "node:module";
@@ -229,22 +230,27 @@ if (has("--serve")) {
     // --only 12-16 or several ranges at once: --only 12-16,30-34
     const only = flag("--only")?.split(",").map((range) => range.split("-").map(Number));
     // What the picture is made from, as one fingerprint (kit/tools/cache.mjs).
-    const files = [];
-    const walk = (dir, skip) => {
+    const filmFiles = [];
+    const engineFiles = [];
+    const cssFiles = [];
+    const templateFiles = [];
+    const walk = (dir, skip, into) => {
       for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
         const path = join(dir, entry.name);
         if (skip(entry.name, path)) continue;
-        if (entry.isDirectory()) walk(path, skip);
-        else if (entry.isFile()) files.push([entry.name, readFileSync(path)]);
+        if (entry.isDirectory()) walk(path, skip, into);
+        else if (entry.isFile()) into.push([entry.name, readFileSync(path)]);
       }
     };
-    walk(film, (name) => skipsFilmFile(name));
-    walk(join(workspace, "kit", "engine"), () => false);
-    walk(join(workspace, "kit", "css"), () => false);
-    if (plan.template) walk(join(workspace, "templates", plan.template), () => false);
+    walk(film, (name) => skipsFilmFile(name), filmFiles);
+    walk(join(workspace, "kit", "engine"), () => false, engineFiles);
+    walk(join(workspace, "kit", "css"), () => false, cssFiles);
+    if (plan.template) walk(join(workspace, "templates", plan.template), () => false, templateFiles);
     const doc = getDocMeta(film, "storyboard");
-    if (!doc && existsSync(join(film, "storyboard.json"))) files.push(["storyboard.json", readFileSync(join(film, "storyboard.json"))]);
+    if (!doc && existsSync(join(film, "storyboard.json"))) filmFiles.push(["storyboard.json", readFileSync(join(film, "storyboard.json"))]);
     const voiceDoc = getDocMeta(film, "voice");
+    const components = componentHashes({ filmFiles, engineFiles, cssFiles, templateFiles, storyboard: doc, voice: voiceDoc, format: `${W}x${H}`, fps, segment: SEGMENT, raw: has("--raw") });
+    const files = [...filmFiles, ...engineFiles, ...cssFiles, ...templateFiles];
     const source = sourceFingerprint({ files, storyboard: doc, voice: voiceDoc, format: `${W}x${H}`, fps, segment: SEGMENT, raw: has("--raw") });
     const stamp = join(segDir, `source-${fps}.sha`);
     const unchanged = existsSync(stamp) && readFileSync(stamp, "utf8") === source;
@@ -256,6 +262,22 @@ if (has("--serve")) {
       const current = existsSync(own) ? readFileSync(own, "utf8") === source : unchanged;
       const touches = only ? only.some(([a, b]) => i * SEGMENT < b && (i + 1) * SEGMENT > a) : has("--force") || !current;
       if (touches || !existsSync(file(i))) wanted.push(i);
+    }
+    const metaFile = join(segDir, `source-${fps}.meta`);
+    const previous = existsSync(metaFile) ? readComponents(readFileSync(metaFile, "utf8")) : null;
+    if (has("--cache-report")) {
+      console.log(previous ? "cache report (inputs since the last render):" : "cache report (no previous render manifest):");
+      const changed = previous ? changedComponents(previous, components) : [];
+      for (let i = 0; i < segments; i++) {
+        const reason = !wanted.includes(i)
+          ? "reuse"
+          : has("--force") ? "--force"
+          : only ? "--only"
+          : !existsSync(file(i)) ? "segment file missing"
+          : changed.length ? `${changed.join(", ")} changed`
+          : "no segment stamp";
+        console.log(`  seg-${String(i).padStart(3, "0")}: ${reason}`);
+      }
     }
     if (!wanted.length) console.log("nothing the picture is made from has changed: every segment is reused (--force renders them anyway)");
     const perSegment = Math.round(SEGMENT * fps);
@@ -300,6 +322,7 @@ if (has("--serve")) {
       }),
     );
     writeFileSync(stamp, source);
+    writeFileSync(metaFile, writeComponents(components));
     // --only says the change touches only those seconds: the other segments stand for this source too, so a later
     // run without --only (make.mjs after a fix) reuses them instead of rendering the whole film again.
     if (only) for (let i = 0; i < segments; i++) if (existsSync(file(i))) writeFileSync(`${file(i)}.sha`, source);

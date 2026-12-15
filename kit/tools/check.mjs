@@ -4,12 +4,14 @@
 //   node kit/tools/check.mjs films/NAME
 //
 // Reads films/NAME/out/picture.mp4 (and NAME.mp4 when it has been mixed). Writes out/sheets/sheet-01.png ...
+// Also seeks the page at key shots and measures caption/pill overflow and clipped panels in Playwright.
 // Looking at the sheets is the point: the numbers only say where to look.
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { getDoc } from "./store.mjs";
 import { readTemplate } from "./template.mjs";
+import { layoutReport } from "./layout.mjs";
 import { cli } from "./cli.mjs";
 
 const { positional } = cli();
@@ -64,6 +66,18 @@ for (const sample of still) {
 }
 const long = runs.filter((run) => run.end - run.start >= 0.5);
 console.log(`frozen time: ${(still.length / 10).toFixed(1)} s in all${long.length ? `; holds of half a second or more at ${long.map((run) => `${run.start.toFixed(1)}-${run.end.toFixed(1)}`).join(", ")}` : "; no hold of half a second or more"}`);
+
+// Layout at key shots: a caption wider than its pill, a row clipped by a panel, a box outside the frame.
+try {
+  const issues = await layoutReport(film);
+  console.log(issues.length ? `layout: ${issues.length} issue(s) at key shots` : "layout: captions and panels fit at key shots");
+  for (const issue of issues.slice(0, 20)) {
+    console.log(`  <- ${issue.shot} @ ${issue.at.toFixed(2)} s: ${issue.kind} ${issue.clipped ? `clipped ${issue.box.join("x")} content ${issue.content.join("x")}` : ""}${issue.clipped && issue.outside ? " and " : ""}${issue.outside ? "outside the frame" : ""}  ${issue.text.slice(0, 60)}`);
+  }
+  if (issues.length) process.exitCode = 1;
+} catch (error) {
+  console.log(`layout: not measured (${String(error.message).split("\n")[0]})`);
+}
 
 // The look against the visual template's golden stills (kit/tools/lookmatch.mjs), when the storyboard names one.
 if (plan?.template) {

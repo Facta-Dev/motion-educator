@@ -10,6 +10,8 @@ export const READING = { warn: 17, error: 21, longest: 104 };
 // Frames: a shot is drawn at its start and at its end at least, and once more when it runs long; across the film,
 // about one frame for every 1.25 seconds, so the board shows what happens and not only where things sit.
 export const FRAMES = { each: 2, long: 3.4, perSecond: 1 / 1.25 };
+// A frame description longer than this is describing the shot, not the picture.
+export const SCREEN = { landscape: 600, portrait: 480 };
 // Words that make Indonesian narration sound like a textbook, with what people say instead.
 const STIFF_ID = { tidak: "nggak", hanya: "cuma", mengapa: "kenapa", bagaimana: "gimana", merupakan: "itu / adalah dihilangkan", namun: "tapi", anda: "kamu", apakah: "(tanya langsung, atau: ... nggak?)", sangat: "banget", kemudian: "terus / habis itu", tersebut: "itu / tadi", yakni: "yaitu dihilangkan", dapat: "bisa", ialah: "itu", saat: "waktu / pas", ketika: "waktu / pas", seperti: "kayak (kalau santai)", telah: "udah / sudah", sebab: "soalnya / karena", agar: "biar / supaya" };
 const STIFF_ID_PHRASES = { "oleh karena itu": "makanya", "di mana": "(pecah jadi dua kalimat)", "yang mana": "(pecah jadi dua kalimat)", "akan tetapi": "tapi", "dengan demikian": "jadi", "selain itu": "terus / lagi pula", "hal ini": "ini", "hal tersebut": "itu" };
@@ -194,6 +196,8 @@ export function checkStoryboard(sb, { take = null, template = null } = {}) {
     if (!acts.has(shot.act)) err(where, `act "${shot.act}" is not one of the storyboard's acts`);
     if (!TYPES.includes(shot.type)) err(where, `type "${shot.type}" is not one of ${TYPES.join(", ")}`);
     for (const [key, min] of Object.entries(MIN)) need(shot, key, where, min);
+    const screenLimit = portrait ? SCREEN.portrait : SCREEN.landscape;
+    if (typeof shot.screen === "string" && shot.screen.length > screenLimit) warn(where, `the "screen" description is ${shot.screen.length} characters (keep a frame note under ${screenLimit}): say what the frame shows, not the whole shot`);
     if (i < shots.length - 1) need(shot, "carries", where, 8);
     if (CAMERA_TYPES.includes(shot.type) && !(typeof shot.camera === "string" && shot.camera.trim().length >= 30)) must(where, '"camera" is missing or too thin: where the camera starts and ends, the lens and what is in focus (references/detail.md)');
     if (i >= 1 && shot.camera && shots[i - 1].camera && shot.camera.trim() === shots[i - 1].camera.trim()) warn(where, "the same camera move as the shot before: change the angle or the move");
