@@ -6,6 +6,7 @@ plaintext body, and every reader decompresses transparently.
 """
 import os
 import sqlite3
+import time
 import zlib
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -14,8 +15,15 @@ from pathlib import Path
 from .seed import seed_schemas
 
 DEFAULT_DB = os.environ.get("MOTION_REGISTRY_DB", os.path.expanduser("~/.motion-educator/registry.db"))
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 SCHEMA = (Path(__file__).with_name("schema.sql")).read_text()
+BUSY_RETRIES = 6
+BUSY_DELAY = 0.05
+
+
+def _is_busy(error):
+    text = str(error).lower()
+    return "locked" in text or "busy" in text
 
 
 def compress_body(raw):
@@ -55,9 +63,20 @@ def backup_db(conn, path, dest=None):
     return dest
 
 
-def connect(path):
+def connect(path, readonly=False):
+    """Open the database. ``readonly`` opens ``mode=ro``: a read never writes, never
+    migrates and never seeds, so ``PRAGMA data_version`` is untouched by a read.
+    The DDL and the seed run only when the stored ``user_version`` is older than
+    ``SCHEMA_VERSION``; an up-to-date database is opened as it is."""
     path = Path(os.path.expanduser(path))
     existed = path.exists()
+    if readonly and existed:
+        # WAL readers do not wait for a writer and a read-only handle cannot run
+        # the DDL, so a `doc list` under a producer's write lock returns at once.
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=60000")
+        return conn
     version = 0
     if existed:
         probe = sqlite3.connect(path)
@@ -68,31 +87,75 @@ def connect(path):
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path, isolation_level=None)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
+    # busy_timeout first: journal_mode itself can wait on another connection.
     conn.execute("PRAGMA busy_timeout=60000")
+    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
     # A database written by an older schema is copied before it is migrated.
     if existed and version < 3:
         backup_db(conn, path)
-    conn.executescript(SCHEMA)
-    store = SqliteStore(conn)
-    if existed and _encoding_migration_needed(conn):
-        _migrate_encoding(conn)
-    seed_schemas(store)
+    if version < SCHEMA_VERSION:
+        conn.executescript(SCHEMA)
+        _add_missing_columns(conn)
+        store = SqliteStore(conn)
+        if existed and _encoding_migration_needed(conn):
+            _migrate_encoding(conn)
+        seed_schemas(store)
     return conn
+
+
+# Columns added after a table first shipped. CREATE TABLE IF NOT EXISTS leaves an
+# older table alone, so an existing database gains them here.
+_ADDED_COLUMNS = {
+    "films": {"document_sha256": "TEXT", "rendered_sha256": "TEXT"},
+    "reviews": {"storyboard_sha256": "TEXT", "master_sha256": "TEXT",
+                "prompt_sha256": "TEXT", "sampled_shots": "INTEGER"},
+}
+
+
+def _add_missing_columns(conn):
+    for table, columns in _ADDED_COLUMNS.items():
+        present = _columns(conn, table)
+        if not present:
+            continue
+        for name, kind in columns.items():
+            if name not in present:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
 
 
 @contextmanager
 def tx(conn, immediate=False):
-    """One transaction per command; nested calls join the open one."""
+    """One transaction per command; nested calls join the open one.
+
+    A writer that finds the database locked retries with bounded backoff, so
+    two producers do not fail the command; ``doc put`` is idempotent, so a
+    retried write lands exactly once."""
     if conn.in_transaction:
         yield
         return
-    conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+    delay = BUSY_DELAY
+    for attempt in range(BUSY_RETRIES):
+        try:
+            conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+            break
+        except sqlite3.OperationalError as error:
+            if not _is_busy(error) or attempt == BUSY_RETRIES - 1:
+                raise
+            time.sleep(delay)
+            delay *= 2
     try:
         yield
-        conn.execute("COMMIT")
+        delay = BUSY_DELAY
+        for attempt in range(BUSY_RETRIES):
+            try:
+                conn.execute("COMMIT")
+                break
+            except sqlite3.OperationalError as error:
+                if not _is_busy(error) or attempt == BUSY_RETRIES - 1:
+                    raise
+                time.sleep(delay)
+                delay *= 2
     except BaseException:
         conn.execute("ROLLBACK")
         raise
@@ -235,22 +298,25 @@ class SqliteStore:
     def upsert_film_sync(self, project_id, slug, episode, language, path, title, status,
                          duration_s, frames, fps, shots, facts, wpm, stt_agreement, lufs,
                          true_peak, effects, kit_version, as_of, storyboard_hash, updated_at,
-                         status_rank, existing_rank):
+                         status_rank, existing_rank, document_sha256=None, rendered_sha256=None):
         self.conn.execute(
             """INSERT INTO films (project_id, slug, episode, language, path, title, status, duration_s,
                  frames, fps, shots, facts, wpm, stt_agreement, lufs, true_peak, effects,
-                 kit_version, as_of, storyboard_hash, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                 kit_version, as_of, storyboard_hash, document_sha256, rendered_sha256, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(project_id, slug) DO UPDATE SET
                  episode=excluded.episode, language=excluded.language, path=excluded.path,
                  title=excluded.title, status=CASE WHEN ? >= ? THEN excluded.status ELSE films.status END,
                  duration_s=excluded.duration_s, frames=excluded.frames, fps=excluded.fps,
                  shots=excluded.shots, facts=excluded.facts, wpm=excluded.wpm,
                  stt_agreement=excluded.stt_agreement, lufs=excluded.lufs, true_peak=excluded.true_peak,
-                 effects=excluded.effects, storyboard_hash=excluded.storyboard_hash, updated_at=excluded.updated_at""",
+                 effects=excluded.effects, storyboard_hash=excluded.storyboard_hash,
+                 document_sha256=excluded.document_sha256, rendered_sha256=excluded.rendered_sha256,
+                 updated_at=excluded.updated_at""",
             (project_id, slug, episode, language, path, title, status, duration_s,
              frames, fps, shots, facts, wpm, stt_agreement, lufs, true_peak, effects,
-             kit_version, as_of, storyboard_hash, updated_at, status_rank, existing_rank),
+             kit_version, as_of, storyboard_hash, document_sha256, rendered_sha256, updated_at,
+             status_rank, existing_rank),
         )
 
     def update_film_status(self, film_id, status, updated_at):
@@ -276,7 +342,8 @@ class SqliteStore:
         return self.conn.execute(
             f"""SELECT p.slug AS project, f.*,
                   (SELECT verdict FROM reviews r WHERE r.film_id=f.id ORDER BY round DESC, id DESC LIMIT 1) AS verdict,
-                  (SELECT count(*) FROM deliveries d WHERE d.film_id=f.id) AS deliveries
+                  (SELECT count(*) FROM deliveries d WHERE d.film_id=f.id) AS deliveries,
+                  (SELECT count(*) FROM publications pub WHERE pub.film_id=f.id) AS publications
                 FROM films f JOIN projects p ON p.id=f.project_id {where}
                 ORDER BY p.slug, f.episode, f.language""",
             params,
@@ -285,19 +352,64 @@ class SqliteStore:
     def films(self):
         return self.conn.execute("SELECT * FROM films").fetchall()
 
+    def film_by_id(self, film_id):
+        return self.conn.execute("SELECT * FROM films WHERE id=?", (film_id,)).fetchone()
+
     def delivery_count(self):
         return self.conn.execute("SELECT count(*) FROM deliveries").fetchone()[0]
 
     # -- reviews, deliveries, runs ---------------------------------------
 
-    def upsert_review(self, film_id, round, verdict, summary, findings, reviewer, created_at):
+    def upsert_review(self, film_id, round, verdict, summary, findings, reviewer,
+                      created_at, storyboard_sha256=None, master_sha256=None,
+                      prompt_sha256=None, sampled_shots=None):
         self.conn.execute(
-            """INSERT INTO reviews (film_id, round, verdict, summary, findings_json, reviewer, created_at)
-               VALUES (?,?,?,?,?,?,?)
+            """INSERT INTO reviews (film_id, round, verdict, summary, findings_json, reviewer,
+                 storyboard_sha256, master_sha256, prompt_sha256, sampled_shots, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(film_id, round, verdict) DO UPDATE SET
-                 summary=excluded.summary, findings_json=excluded.findings_json, reviewer=excluded.reviewer""",
-            (film_id, round, verdict, summary, findings, reviewer, created_at),
+                 summary=excluded.summary, findings_json=excluded.findings_json,
+                 reviewer=excluded.reviewer, storyboard_sha256=excluded.storyboard_sha256,
+                 master_sha256=excluded.master_sha256, prompt_sha256=excluded.prompt_sha256,
+                 sampled_shots=excluded.sampled_shots""",
+            (film_id, round, verdict, summary, findings, reviewer, storyboard_sha256,
+             master_sha256, prompt_sha256, sampled_shots, created_at),
         )
+
+    def reviews_for_film(self, film_id):
+        return self.conn.execute(
+            "SELECT * FROM reviews WHERE film_id=? ORDER BY round, id", (film_id,)
+        ).fetchall()
+
+    def latest_review(self, film_id, verdict=None):
+        where, params = "film_id=?", [film_id]
+        if verdict:
+            where, params = "film_id=? AND verdict=?", [film_id, verdict]
+        return self.conn.execute(
+            f"SELECT * FROM reviews WHERE {where} ORDER BY round DESC, id DESC LIMIT 1", params
+        ).fetchone()
+
+    def upsert_publication(self, film_id, platform, url, published_at, note):
+        self.conn.execute(
+            """INSERT INTO publications (film_id, platform, url, published_at, note)
+               VALUES (?,?,?,?,?)
+               ON CONFLICT(film_id, platform, url) DO UPDATE SET
+                 published_at=excluded.published_at, note=excluded.note""",
+            (film_id, platform, url, published_at, note),
+        )
+
+    def publications(self, project=None):
+        where, params = "", []
+        if project:
+            where, params = "WHERE p.slug = ?", [project]
+        return self.conn.execute(
+            f"""SELECT pub.*, f.slug AS film, f.episode, f.language, p.slug AS project
+                FROM publications pub
+                JOIN films f ON f.id = pub.film_id
+                JOIN projects p ON p.id = f.project_id {where}
+                ORDER BY p.slug, f.episode, f.language, pub.platform, pub.url""",
+            params,
+        ).fetchall()
 
     def upsert_delivery(self, film_id, destination, note, delivered_at):
         self.conn.execute(

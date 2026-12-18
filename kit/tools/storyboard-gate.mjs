@@ -52,6 +52,97 @@ export function claimHasNumber(claim, token) {
 }
 export { NUMBER_WORDS };
 
+// A version is not a claim: C++20, Qt 6 and ES2015 name a technology, not a count. Strip them before reading
+// the numbers a shot asserts (a date such as 2026-12-15 is still a claim).
+const VERSION = /\b(?:c\+\+|qt|es\d*|html\d*|css\d*|js|ts|node|python|java|go|rust|swift|kotlin|android|ios|macos|windows|linux|ubuntu|chrome|firefox|safari|opengl|webgl|vulkan|cuda|api|utf|iso|v|version|release|build|gl|gpt)\s*\d+(?:[.,]\d+)*/gi;
+// "frame 0", "sheet 1/5" and a bike's 29" size point at something; they are
+// references or names, not claims.
+const REFERENCE = /\b(?:frame|shot|sheet|page|part|figure|step|chapter)\s+\d+(?:\s*\/\s*\d+)?/gi;
+const SIZE = /\b\d+(?:\.\d+)?"/g;
+export function numberClaims(text) {
+  return numberTokens(String(text ?? "").replace(VERSION, " ").replace(REFERENCE, " ").replace(SIZE, " "));
+}
+const MAGNITUDE = /\b(juta|ribu|ratus|persen|miliar|mill[oó]n(?:es)?|mil|cien(?:tos)?|million|thousand|hundred|percent|billion)\b/i;
+export function statesNumber(text) {
+  return numberClaims(text).length > 0 || MAGNITUDE.test(String(text ?? ""));
+}
+
+// ── The language a line is written in ──────────────────────────────────────
+// Function words are the cheap tell: a Spanish cost row inside an English
+// board carries "por", "de" or "la" even when the nouns are proper. Tokens
+// that keep a capital (proper nouns, acronyms, a sentence's first word) are
+// not evidence, and code, URLs and number tokens are skipped.
+const STOPWORDS = {
+  en: new Set("the a an of to and in is are was were that this with for on as at by from it its be been has have had not but or if when how what which who why where can could should would will may might do does did more most than then there these those their they we you your our my he she his her one two three four five about after before into over under between because while also just only very no use using used make makes".split(" ")),
+  es: new Set("el la los las de del que y en un una unos unas por con para es son su sus lo como más pero sin sobre entre cuando muy ya hay este esta estos estas ese esa esos esas ser está están desde hasta porque aunque también solo puede pueden tiene tienen hace hacer donde dónde cual cuál cómo qué quien quién cuándo cuanto cuánto no se le les me te nos fue era han ha cada todo toda todos todas otro otra mientras después antes bajo contra".split(" ")),
+};
+export function languageLeak(text, language) {
+  if (language !== "en" && language !== "es") return null;
+  const source = String(text ?? "");
+  const other = language === "en" ? "es" : "en";
+  const cleaned = source
+    .replace(/https?:\/\/\S+/gi, " ")
+    .replace(/\S*(?:[_/@{}<>[\]|~^])\S*/g, " ")
+    .replace(/\b\w*\d\w*\b/g, " ");
+  let own = 0;
+  let theirs = 0;
+  let sample = null;
+  for (const raw of cleaned.split(/\s+/)) {
+    const word = raw.replace(/^[^\p{L}]+|[^\p{L}]+$/gu, "");
+    if (word.length < 2) continue;
+    const lower = word.toLowerCase();
+    // A capital is a proper noun or the first word of a sentence, not a stopword.
+    if (raw !== raw.toLowerCase()) continue;
+    if (STOPWORDS[language].has(lower)) own++;
+    else if (STOPWORDS[other].has(lower)) {
+      theirs++;
+      sample ??= lower;
+    }
+  }
+  return theirs >= 1 && theirs > own ? { language: other, word: sample } : null;
+}
+
+// Every string that becomes a picture: the screen note, the frame notes and
+// the lettering a frame draws. Voice and caption are checked beside these.
+export function visualTexts(shot) {
+  const texts = [];
+  if (typeof shot?.screen === "string") texts.push(["screen", shot.screen]);
+  for (const frame of shot?.frames ?? []) {
+    if (typeof frame.note === "string") texts.push(["frame note", frame.note]);
+    for (const thing of frame.draw ?? []) {
+      if (typeof thing?.text === "string") texts.push(["frame text", thing.text]);
+    }
+  }
+  return texts;
+}
+
+// The numbers a viewer actually reads: the lettering a frame draws, and text
+// quoted in the screen note. The rest of a screen note is production prose
+// (pixel sizes, coordinates, opacities), not a claim.
+export function visualClaims(shot) {
+  const claims = [];
+  for (const [field, text] of visualTexts(shot)) {
+    if (field === "frame text") claims.push([field, text]);
+    else if (field === "screen") {
+      // Keep the closing quote: a 29" size is a name, and the number stripper needs the inch mark.
+      for (const match of String(text).matchAll(/(['"])(.*?)\1/g)) claims.push([field, match[2] + match[1]]);
+    }
+  }
+  return claims;
+}
+
+// Fact status: a count may only include active facts, and a "pass/proven"
+// line may not cite one the pack itself records as failed.
+const FACT_STATUS = ["active", "dormant", "conflict"];
+const PACK_STATUS = ["pass", "fail", "known_gap", "neutral"];
+const NON_ACTIVE = new Set(["dormant", "conflict"]);
+const PACK_BAD = new Set(["fail", "known_gap"]);
+const NUMBER_WORD = /\b(zero|one|two|three|four|five|six|seven|eight|nine|ten|cero|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\b/gi;
+const PASS_CLAIM = /\b(proves?|proven|passes?|passed|pass|verified|works?|zero errors?|no errors?|0 errors?|demuestra|demuestran|pasa|pasan|aprobado|cero errores|sin errores)\b/i;
+export function promiseCounts(text) {
+  return [...numberClaims(text), ...(String(text ?? "").match(NUMBER_WORD) ?? []).map((word) => word.toLowerCase())];
+}
+
 // The gate. Every rule in references/storyboard.md that can be decided from
 // the document alone. `take` is the voice document (or null); `template` is
 // the parsed template.json (or null when the storyboard names one that is not
@@ -138,11 +229,20 @@ export function checkStoryboard(sb, { take = null, template = null } = {}) {
   need(sb.look ?? {}, "mood", "look", 20);
   if (!sb.music?.bpm) warn("storyboard", '"music.bpm" is missing: cuts cannot be checked against the beat');
   const facts = new Map((sb.facts ?? []).map((fact) => [fact.id, fact]));
+  const notActive = [];
   for (const fact of sb.facts ?? []) {
     need(fact, "claim", `fact ${fact.id}`, 12);
     need(fact, "source", `fact ${fact.id}`, 8);
+    if (fact.status != null && !FACT_STATUS.includes(fact.status)) err(`fact ${fact.id}`, `"status" must be one of ${FACT_STATUS.join(", ")}; got "${fact.status}"`);
+    if (fact.pack_status != null && !PACK_STATUS.includes(fact.pack_status)) err(`fact ${fact.id}`, `"pack_status" must be one of ${PACK_STATUS.join(", ")}; got "${fact.pack_status}"`);
+    if (NON_ACTIVE.has(fact.status)) notActive.push(fact);
   }
   if (facts.size === 0) err("storyboard", "no facts: an explainer states what it claims and where each claim comes from");
+  // A promise counts what the film will show: a dormant or conflicting fact may not be part of that count.
+  const counts = promiseCounts(sb.promise);
+  if (counts.length && notActive.length) {
+    err("storyboard", `the promise states a count ("${counts[0]}") but fact ${notActive[0].id} is ${notActive[0].status}: a count may include only active facts`);
+  }
   const acts = new Map((sb.acts ?? []).map((act) => [act.id, act]));
   for (const act of sb.acts ?? []) {
     need(act, "title", `act ${act.id}`, 2);
@@ -212,8 +312,8 @@ export function checkStoryboard(sb, { take = null, template = null } = {}) {
         const speed = plain(shot.voice).length / Math.max(0.3, dur - 0.3);
         if (speed > 27) err(where, `the spoken line is ${plain(shot.voice).length} characters for a ${dur.toFixed(1)} s shot: no voice speaks that fast (the take will set the real length)`);
       }
-      const statesNumber = /\d/.test(shot.voice) || /\b(juta|ribu|ratus|persen|miliar|million|thousand|hundred|percent|billion)\b/i.test(shot.voice);
-      if (statesNumber && !(shot.facts?.length > 0)) err(where, "the spoken line states a number but the shot cites no fact");
+      // A number is a claim, whether said, captioned or drawn; a version token is not.
+      if (statesNumber(shot.voice) && !(shot.facts?.length > 0)) err(where, "the spoken line states a number but the shot cites no fact");
     }
     // Captions are read, so they get a reading-speed check. (A shot with no caption shows its spoken line instead.)
     if (shot.caption) {
@@ -223,20 +323,45 @@ export function checkStoryboard(sb, { take = null, template = null } = {}) {
       if (speed > READING.error) err(where, `caption needs ${speed.toFixed(0)} characters a second (maximum ${READING.error}): shorten it or lengthen the shot`);
       else if (speed > READING.warn) warn(where, `caption needs ${speed.toFixed(0)} characters a second (comfortable is under ${READING.warn})`);
       // A number on screen is a claim: it has to point at a fact.
-      if (/\d/.test(text) && !(shot.facts?.length > 0)) err(where, "the caption states a number but the shot cites no fact");
+      if (statesNumber(text) && !(shot.facts?.length > 0)) err(where, "the caption states a number but the shot cites no fact");
     }
     for (const id of shot.facts ?? []) {
       if (!facts.has(id)) err(where, `cites fact "${id}", which is not in the fact sheet`);
       used.add(id);
     }
+    // Every string that becomes a picture must be in the film's language, and a number in the lettering is a claim too.
+    for (const [field, text] of visualTexts(shot)) {
+      const leak = languageLeak(text, sb.language);
+      if (leak) err(where, `the ${field} looks ${leak.language === "en" ? "English" : "Spanish"} in a film written in ${sb.language} ("${leak.word}"): write it in ${sb.language}`);
+    }
+    for (const [field, text] of visualClaims(shot)) {
+      if (statesNumber(text) && !(shot.facts?.length > 0)) {
+        const token = numberClaims(text)[0];
+        err(where, `the ${field} states a number${token ? ` ("${token}")` : ""} but the shot cites no fact`);
+      }
+    }
+    for (const [field, text] of [["voice", shot.voice], ["caption", shot.caption]]) {
+      const leak = languageLeak(text, sb.language);
+      if (leak) err(where, `the ${field} looks ${leak.language === "en" ? "English" : "Spanish"} in a film written in ${sb.language} ("${leak.word}"): write it in ${sb.language}`);
+    }
+    // A claim of success may not lean on a fact the pack records as failed or as a known gap.
+    const claimedPass = PASS_CLAIM.test([shot.voice, shot.caption, ...visualTexts(shot).map(([, text]) => text)].filter(Boolean).join(" "));
+    if (claimedPass) {
+      const failed = (shot.facts ?? []).map((id) => facts.get(id)).filter((fact) => fact && PACK_BAD.has(fact.pack_status));
+      if (failed.length) err(where, `claims that it works while fact ${failed[0].id} has pack_status "${failed[0].pack_status}": say what failed, or drop the claim`);
+    }
     // The citation is the hard rule; the claim carrying the number is the
     // check a person did by hand in the series. Warn, because a claim may
     // state the same figure in words or in another unit.
-    if (facts.size && shot.facts?.length && shot.caption) {
+    if (facts.size && shot.facts?.length) {
       const claims = shot.facts.map((id) => facts.get(id)?.claim ?? "").join(" ");
-      for (const token of new Set(numberTokens(shot.caption))) {
-        if (!claimHasNumber(claims, token)) warn(where, `the caption's number "${token}" is not in the claim of the fact(s) it cites (${shot.facts.join(", ")}): say which row carries it`);
-      }
+      const check = (label, body) => {
+        for (const token of new Set(numberClaims(body))) {
+          if (!claimHasNumber(claims, token)) warn(where, `the ${label}'s number "${token}" is not in the claim of the fact(s) it cites (${shot.facts.join(", ")}): say which row carries it`);
+        }
+      };
+      if (shot.caption) check("caption", shot.caption);
+      for (const [field, text] of visualClaims(shot)) check(field, text);
     }
     // The frames: the shot drawn, more than once, in the frame's own coordinates.
     const frames = shot.frames ?? [];

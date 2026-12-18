@@ -29,7 +29,7 @@ kit/domain/ports.py       Protocols: ProjectRepository, FilmRepository,
           ^
           |  implemented structurally by
 kit/data/sqlite.py        SqliteStore: every query; connect/tx/default_db
-kit/data/schema.sql       all DDL and the current_* views (user_version = 7)
+kit/data/schema.sql       all DDL and the current_* views (user_version = 8)
 kit/data/ollama.py        OllamaEmbeddings: POST /api/embed, L2-normalized
 kit/data/seed.py          built-in schemas and the season-3 plan seed
 ```
@@ -130,40 +130,59 @@ workspace by walking up for `kit/engine/motion.js`, serves the film over a
 local HTTP server, and answers `/storyboard.json` and `/voice/voice.json`
 from the documents.
 
-Shared plumbing: `store.mjs` (documents), `cache.mjs` (segment key),
+Shared plumbing: `store.mjs` (documents), `cache.mjs` (per-segment key),
 `template.mjs` (template lookup + schema check), `cli.mjs` (flags and the
 positional film), `test_registry.py` / `test_*.mjs` (unit tests).
+
+**One kit resolution.** `MOTION_KIT` names the skill's kit; `store.mjs` calls
+that kit's `registry.py` instead of a workspace copy. The film's page still
+loads the workspace `kit/engine`, so the two must be the same checkout:
+`doctor.mjs` prints the kit version and an md5 of the tool layer and fails when
+a named `MOTION_KIT` does not match the workspace.
 
 ## 4. Audio: the sound layer
 
 `kit/audio/voice.mjs` performs one take (`--script` for a person or a speech
 connector, `--generate` for ElevenLabs/Vertex) and aligns the heard words to
 the written ones (`timeline.mjs` does the cut arithmetic as pure functions).
-`--retime` writes the shot times into the storyboard document and the cut
-into the voice document. `mix.py` reads the `cues` and `storyboard` documents,
-lays music, effects and voice at measured levels, and writes the mixed film.
-`music.mjs` composes a bed; `foley.py` helps place effects.
+A take is refused when it reaches the provider's cap (640 s or 10 MiB) or runs
+under 80% of the words/measured-wpm estimate. On Vertex, `--generate --vertex
+--chunk-acts` performs a long script a few acts at a time, joins the chunks
+with small silences and records `{chunks, joins}` in the take, so no take is
+truncated at the cap. Speech-to-Text runs per 25 s chunk with retry and keeps
+partial words on failure; `--estimate-words` needs `--accept-estimate`, which
+is recorded in the voice document. `--retime` writes the shot times into the
+storyboard document and the cut into the voice document. `mix.py` reads the
+`cues` and `storyboard` documents, lays music, effects and voice at measured
+levels, and writes the mixed film. `music.mjs` composes a bed; `foley.py` helps
+place effects.
 
 ## The 4-second segment cache
 
 `render.mjs` cuts the picture into 4-second segments (`--segment`), each its
-own MP4 that starts on a keyframe. The source fingerprint (`cache.mjs`) hashes:
+own MP4 that starts on a keyframe. The key (`cache.mjs`) is computed **per
+segment** from only the inputs that affect it:
 
 - every file in the film folder except `out/`, `storyboard/`,
   `node_modules/`, `cues.*`, `storyboard.json`, `storyboard.html`, `.mp3`,
-  `.wav`, `.py` and dotfiles;
-- `kit/engine/` and `kit/css/` in the workspace;
-- `templates/<key>/` when the storyboard names one;
-- the current `storyboard` document `{version, sha}` (or the fallback file);
-- the current `voice` document `{version, sha}`, because the cut moves the
-  captions;
+  `.wav`, `.py` and dotfiles (the film's renderer);
+- `kit/engine/`, `kit/css/` and `templates/<key>/` (the renderer, the look and
+  the template);
+- the storyboard shots that overlap `[i×segment, (i+1)×segment)` and the voice
+  timings (`lines`/`pieces`) of those shots;
 - `WxH@fps/segment` and `--raw`.
 
-Each finished segment writes `<segment>.sha` with that fingerprint, so an
-interrupted render resumes where it stopped. A whole-render `source-<fps>.sha`
-covers older renders. `--only 12-16` re-renders the touching segments and
-stamps the rest for the same source; `--force` ignores both. A change to the
-cue sheet or a delivery export costs no rendering.
+A shot changed at 60 s therefore invalidates the segments that show it and
+leaves the first minute alone. Each finished segment writes `<segment>.sha`
+with its own key, so an interrupted render resumes where it stopped. `--only
+12-16` renders the touching segments and stamps only those; it never blesses a
+segment it did not draw. Before concatenating, the renderer compares every
+`seg-*.sha` with the current key and refuses to concat when any differs,
+naming the stale segments: a fix that retimes later scenes cannot ship a
+picture spliced from two generations. A whole-render `source-<fps>.sha` is
+still written for `--cache-report`; it no longer substitutes for per-segment
+evidence. `--force` ignores the stamps. A change to the cue sheet or a
+delivery export costs no rendering.
 
 The final picture is the concatenation of the segment files, with the
 template's finishing pass (bloom and grain) applied before encoding.

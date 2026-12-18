@@ -39,7 +39,8 @@ class FilmRepository(Protocol):
                          status, duration_s, frames, fps, shots, facts, wpm,
                          stt_agreement, lufs, true_peak, effects, kit_version,
                          as_of, storyboard_hash, updated_at, status_rank,
-                         existing_rank) -> None: ...
+                         existing_rank, document_sha256=None,
+                         rendered_sha256=None) -> None: ...
 
     def update_film_status(self, film_id, status, updated_at) -> None: ...
 
@@ -111,8 +112,19 @@ class ProjectDocumentRepository(Protocol):
 
 
 class ReviewRepository(Protocol):
-    def upsert_review(self, film_id, round, verdict, summary, findings,
-                      reviewer, created_at) -> None: ...
+    def upsert_review(self, film_id, round, verdict, summary, findings, reviewer,
+                      created_at, storyboard_sha256=None, master_sha256=None,
+                      prompt_sha256=None, sampled_shots=None) -> None: ...
+
+    def reviews_for_film(self, film_id) -> Sequence[Any]: ...
+
+    def latest_review(self, film_id, verdict=None) -> Any: ...
+
+
+class PublicationRepository(Protocol):
+    def upsert_publication(self, film_id, platform, url, published_at, note) -> None: ...
+
+    def publications(self, project=None) -> Sequence[Any]: ...
 
 
 class DeliveryRepository(Protocol):
@@ -173,5 +185,5 @@ class UnitOfWork(Protocol):
 class RegistryStore(ProjectRepository, FilmRepository, DocumentRepository,
                     SchemaRepository, PlanRepository, ProjectDocumentRepository,
                     ReviewRepository, DeliveryRepository, RunRepository,
-                    KnowledgeRepository, UnitOfWork, Protocol):
+                    PublicationRepository, KnowledgeRepository, UnitOfWork, Protocol):
     """The whole store as the application services see it."""

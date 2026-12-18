@@ -57,3 +57,68 @@ export function sourceFingerprint({ files = [], storyboard = null, voice = null,
   hash.update(`${format}@${fps}/${segment}${raw ? "raw" : ""}`);
   return hash.digest("hex");
 }
+
+// ── Per-segment keys ──────────────────────────────────────────────────────
+// A segment is made from the engine and look (global), the shots that overlap
+// its window and the voice timings of those shots. Changing a shot at 60 s
+// therefore invalidates the segments around 60 s and leaves the rest alone.
+// A document rewritten with the same values must never change a key, so
+// objects are serialised with sorted keys.
+const stable = (value) =>
+  JSON.stringify(value, (_key, item) =>
+    item && typeof item === "object" && !Array.isArray(item)
+      ? Object.fromEntries(Object.keys(item).sort().map((key) => [key, item[key]]))
+      : item);
+
+export function segmentFingerprint({ index, segment = 4, filmFiles = [], engineFiles = [], cssFiles = [], templateFiles = [], storyboard = null, voice = null, format, fps, raw = false }) {
+  const hash = createHash("sha256");
+  hash.update(`${format}@${fps}/${segment}${raw ? "raw" : ""}`);
+  for (const files of [filmFiles, engineFiles, cssFiles, templateFiles]) {
+    for (const [name, content] of files) hash.update(name).update(content);
+  }
+  const sb = storyboard ?? {};
+  // Look and template are the whole film's colour and finish, not one shot's.
+  hash.update(stable({ template: sb.template ?? null, look: sb.look ?? null, clock: sb.clock ?? null, seed: sb.seed ?? null }));
+  const from = index * segment;
+  const to = from + segment;
+  const shots = (sb.shots ?? []).filter((shot) => shot.end > from && shot.start < to);
+  hash.update(stable(shots));
+  if (voice) {
+    const lines = voice.lines ?? {};
+    const picked = {};
+    for (const shot of shots) if (lines[shot.id]) picked[shot.id] = lines[shot.id];
+    // A stretch of the take plays at `at` in the film and lasts to-from.
+    const pieces = (voice.pieces ?? []).filter((piece) =>
+      Number.isFinite(piece.at) && Number.isFinite(piece.from) && Number.isFinite(piece.to)
+        ? piece.at + (piece.to - piece.from) > from && piece.at < to
+        : false);
+    hash.update(stable({ lines: picked, pieces }));
+  }
+  return hash.digest("hex");
+}
+
+// The key of every segment of a film.
+export function segmentKeys({ segments, ...options }) {
+  return Array.from({ length: segments }, (_, index) => segmentFingerprint({ ...options, index }));
+}
+
+// Segments whose stamp is not the current key, or whose file is missing.
+// Rendering concatenates only when this is empty: a mixed generation is the
+// E16 splice.
+export function staleSegments({ keys, stamps = [], files = [] }) {
+  return keys.map((key, index) => (files[index] && stamps[index] === key ? -1 : index)).filter((index) => index >= 0);
+}
+
+// Which segments a render must draw: those touched by --only, or every stale
+// one. A missing file is always drawn. --only never stamps a segment it did
+// not render.
+export function wantedSegments({ keys, stamps = [], files = [], segment = 4, only = null, force = false }) {
+  const wanted = [];
+  keys.forEach((key, index) => {
+    const touches = only
+      ? only.some(([a, b]) => index * segment < b && (index + 1) * segment > a)
+      : force || !files[index] || stamps[index] !== key;
+    if (touches || !files[index]) wanted.push(index);
+  });
+  return wanted;
+}

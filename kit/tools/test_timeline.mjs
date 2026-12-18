@@ -2,7 +2,7 @@
 //   node --test kit/tools/test_timeline.mjs
 import test from "node:test";
 import assert from "node:assert/strict";
-import { applyTimes, buildTimeline, cutOf, round } from "../audio/timeline.mjs";
+import { applyTimes, buildTimeline, cutOf, durationBudget, projectedSeconds, round } from "../audio/timeline.mjs";
 
 const CUT = { first: 0.15, lead: 0.1, pause: 0.75, tail: 0.9 };
 const manifest = (lines, duration = 10) => ({ take: { duration }, lines });
@@ -105,4 +105,17 @@ test("applyTimes returns a retimed board and leaves the document it was read fro
   assert.equal(next.shots[0].caption, "x");
   assert.equal(board.shots[0].start, 0);
   assert.equal(board.duration, 9);
+});
+
+test("the duration budget projects words at the measured pace", () => {
+  assert.equal(projectedSeconds(280, 140), 120);
+  const over = durationBudget({ words: 1000, wpm: 140, maxSeconds: 420 });
+  assert.equal(over.over, true);
+  assert.equal(over.waived, false);
+  assert.ok(Math.abs(over.projected - 428.571) < 0.01);
+  const waived = durationBudget({ words: 1000, wpm: 140, maxSeconds: 420, waiver: "the client asked for the long cut" });
+  assert.equal(waived.waived, true);
+  const fits = durationBudget({ words: 900, wpm: 140, maxSeconds: 420 });
+  assert.equal(fits.over, false);
+  assert.equal(durationBudget({ words: 900, wpm: 140, maxSeconds: 0 }).over, false);
 });

@@ -8,7 +8,12 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const kit = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+// One kit resolution: MOTION_KIT names the skill root (the folder holding kit/) or the kit
+// itself when a workspace holds an older copy; every tool call goes through the same
+// registry.py. The workspace's kit/engine is still what the film's page loads, so
+// doctor.mjs compares the two.
+const namedKit = process.env.MOTION_KIT ? resolve(process.env.MOTION_KIT) : null;
+const kit = namedKit ? (existsSync(join(namedKit, "kit", "engine", "motion.js")) ? join(namedKit, "kit") : namedKit) : resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const registry = join(kit, "tools", "registry.py");
 
 /** @typedef {"storyboard"|"cues"|"voice"|"words"|"take"} DocumentKind */

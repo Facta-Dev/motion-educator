@@ -138,8 +138,96 @@ export async function performVertex({ text, voice = {} }) {
   return { audio, mime, model, voiceName, languageCode };
 }
 
+// ── The take limits ────────────────────────────────────────────────────────
+// Gemini TTS returns a hard-capped take (655.05 s / 10,482,092 bytes in the
+// Season 3 incident) without an error. A take at the cap, or far shorter than
+// the script needs, is a truncated take, never a narration.
+export const TAKE = { seconds: 640, bytes: 10 * 1024 * 1024, minRatio: 0.8, wpm: 140 };
+
+export function takeProblems({ duration, bytes, words = 0, wpm = TAKE.wpm }) {
+  const problems = [];
+  if (!(duration > 0)) problems.push("the take has no duration");
+  if (duration >= TAKE.seconds) problems.push(`the take is ${duration.toFixed(1)} s: the provider caps it at ${TAKE.seconds} s (split the script at act boundaries)`);
+  if (bytes >= TAKE.bytes) problems.push(`the take is ${(bytes / (1024 * 1024)).toFixed(1)} MiB: the provider caps it at 10 MiB (split the script at act boundaries)`);
+  if (words > 0 && duration > 0 && wpm > 0) {
+    const expected = (words / wpm) * 60;
+    if (duration < expected * TAKE.minRatio) {
+      problems.push(`the take is ${duration.toFixed(1)} s but ${words} words at ${wpm} wpm needs about ${expected.toFixed(0)} s: under ${Math.round(TAKE.minRatio * 100)}% of the script, so the take is cut off`);
+    }
+  }
+  return problems;
+}
+
+// An estimated take is a guess between words: it is never imported silently.
+export function estimatedGate({ estimated, accepted }) {
+  if (estimated && !accepted) {
+    return "word times estimated from the script: pass --accept-estimate to cut on approximate times (recorded in the voice document)";
+  }
+  return null;
+}
+
+// ── A long script, performed a few acts at a time ─────────────────────────
+// One take over the provider's cap is truncated, and a take that fails after
+// six minutes loses the work. The script is split at act boundaries into a
+// few contiguous groups whose longest group is as small as possible; the
+// narration and its order are unchanged.
+export function planActChunks(sb, { chunks = 3 } = {}) {
+  const plain = (text) => String(text ?? "").replace(/\[[^\]]*\]/g, " ").replaceAll("*", "").replace(/\s+/g, " ").trim();
+  const wordsOf = (group) => group.shots.reduce((n, shot) => n + plain(shot.voice).split(" ").filter(Boolean).length, 0);
+  const groups = [];
+  for (const shot of sb.shots ?? []) {
+    if (typeof shot.voice !== "string" || !shot.voice.trim()) continue;
+    const last = groups.at(-1);
+    if (last && last.act === shot.act) last.shots.push(shot);
+    else groups.push({ act: shot.act, shots: [shot] });
+  }
+  if (!groups.length) return [];
+  const wanted = Math.max(1, Math.min(chunks, groups.length));
+  let best = { max: Infinity, bounds: [] };
+  const choose = (start, left, acc) => {
+    if (left === 1) {
+      const bounds = [...acc, groups.length];
+      let max = 0;
+      for (let i = 1; i < bounds.length; i++) {
+        let words = 0;
+        for (let j = bounds[i - 1]; j < bounds[i]; j++) words += wordsOf(groups[j]);
+        max = Math.max(max, words);
+      }
+      if (max < best.max) best = { max, bounds };
+      return;
+    }
+    for (let i = start; i <= groups.length - left + 1; i++) choose(i + 1, left - 1, [...acc, i]);
+  };
+  choose(1, wanted, [0]);
+  const planned = [];
+  for (let i = 1; i < best.bounds.length; i++) {
+    const acts = groups.slice(best.bounds[i - 1], best.bounds[i]);
+    planned.push({
+      text: acts.map((group) => group.shots.map((shot) => plain(shot.voice)).join(" ")).join("\n\n"),
+      words: acts.reduce((n, group) => n + wordsOf(group), 0),
+      acts: acts.map((group) => group.act),
+    });
+  }
+  return planned;
+}
+
+// Where each chunk sits on the joined take's clock, and the take's length.
+export function joinOffsets(durations, join = 0.35) {
+  let at = 0;
+  const chunks = durations.map((duration, index) => {
+    const from = at;
+    at += duration + (index < durations.length - 1 ? join : 0);
+    return { from, to: from + duration };
+  });
+  return { chunks, duration: at };
+}
+
+export function offsetWords(words, start) {
+  return words.map((word) => ({ ...word, start: word.start + start, end: word.end + start }));
+}
+
 // ── Speech-to-Text: the word times for the take ────────────────────────────
-const CHUNK = 50; // seconds; the API refuses inline audio over 60 s, so stay clear of it
+const CHUNK = 25; // seconds; the API refuses inline audio over 60 s, so stay clear of it
 const parseSeconds = (value) => {
   const text = String(value ?? "").trim().replace(/s$/, "");
   return text ? Number(text) : NaN;
@@ -208,12 +296,28 @@ async function recognize(file, languageCode) {
   return words;
 }
 
+// A 25 s chunk that fails is retried with backoff before the take is
+// declared untimed: a transient 5xx on one chunk must not cost the take.
+async function recognizeWithRetry(file, languageCode, attempt = 0) {
+  try {
+    return await recognize(file, languageCode);
+  } catch (error) {
+    if (attempt >= 2) throw error;
+    await new Promise((done) => setTimeout(done, 1500 * (attempt + 1)));
+    return recognizeWithRetry(file, languageCode, attempt + 1);
+  }
+}
+
 export async function transcribeWords({ take, duration, languageCode }) {
   const spans = spansOf(take, duration);
   const scratch = join(take, "..", `.stt-${process.pid}`);
+  // Partial words survive a failure: the chunks already heard are not paid for twice.
+  const partial = join(take, "..", ".stt-partial.json");
   rmSync(scratch, { recursive: true, force: true });
+  rmSync(partial, { force: true });
   mkdirSync(scratch, { recursive: true });
   const words = [];
+  let failure = null;
   try {
     for (const [index, span] of spans.entries()) {
       if (span.silent) continue;
@@ -223,16 +327,23 @@ export async function transcribeWords({ take, duration, languageCode }) {
       const file = join(scratch, `chunk-${String(index).padStart(2, "0")}.mp3`);
       const cut = spawnSync("ffmpeg", ["-y", "-loglevel", "error", "-ss", String(from), "-t", String(to - from), "-i", take, "-ac", "1", "-ar", "24000", "-c:a", "libmp3lame", "-b:a", "128k", file], { encoding: "utf8" });
       if (cut.status !== 0) throw new Error(`could not cut the take at ${from.toFixed(1)} s: ${(cut.stderr ?? "").slice(0, 200)}`);
-      const heard = await recognize(file, languageCode);
+      const heard = await recognizeWithRetry(file, languageCode);
       for (const word of heard) {
         word.start += from;
         word.end += from;
         words.push(word);
       }
+      writeFileSync(partial, `${JSON.stringify({ take, heard_until: to, words }, null, 1)}\n`);
     }
+  } catch (error) {
+    failure = error;
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
+  if (failure) {
+    throw new Error(`${failure.message}; ${words.length} word(s) kept in ${partial}`);
+  }
+  rmSync(partial, { force: true });
   if (!words.length) throw new Error("Speech-to-Text returned no words");
   return words;
 }

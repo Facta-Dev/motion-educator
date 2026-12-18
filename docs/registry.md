@@ -28,7 +28,7 @@ kit/domain/ports.py      ProjectRepository, FilmRepository, ..., KnowledgeReposi
                          EmbeddingProvider, UnitOfWork
 kit/data/sqlite.py       SqliteStore: every query; connect/tx/default_db
 kit/data/ollama.py       OllamaEmbeddings: local /api/embed adapter
-kit/data/schema.sql      all DDL and the current_* views (user_version = 7)
+kit/data/schema.sql      all DDL and the current_* views (user_version = 8)
 kit/data/seed.py         built-in schemas and the season-3 plan
 ```
 
@@ -49,10 +49,13 @@ migration. The sha256 is computed over the **plaintext** body, so versions,
 
 `connect()` migrates a version-5 database on open: it adds `encoding`,
 compresses every plaintext row in one transaction, and keeps the plaintext
-sha. Schema version 7 adds the knowledge tables; `CREATE TABLE IF NOT EXISTS`
-migrates older databases on open without touching existing rows. The same
-compression sweep is explicit and idempotent; `--vacuum` reclaims the pages
-afterwards (VACUUM cannot run inside a transaction):
+sha. Schema version 8 adds the review evidence columns, the film state hashes
+and the `publications` table; the DDL and the schema seed run only when
+`user_version < SCHEMA_VERSION`, so opening a current database writes nothing.
+`CREATE TABLE IF NOT EXISTS` plus an `ALTER TABLE` sweep migrates older
+databases on open without touching existing rows. The same compression sweep
+is explicit and idempotent; `--vacuum` reclaims the pages afterwards (VACUUM
+cannot run inside a transaction):
 
 ```sh
 python3 kit/tools/registry.py compress --vacuum
@@ -125,6 +128,43 @@ python3 kit/tools/registry.py doc export FILM
 python3 kit/tools/registry.py doc verify FILM
 ```
 
+`doc get`, `doc list`, `doc export` and `status` open the database read-only
+(`file:...?mode=ro`). They never run the DDL, the seed or a write transaction,
+so a read during a producer's write leaves `PRAGMA data_version` unchanged and
+returns without waiting on the writer. Writers retry `SQLITE_BUSY` with bounded
+backoff; `doc put` is idempotent, so a retried write creates exactly one version.
+
+## Review evidence, deliveries and publications
+
+A review is bound to the content it saw:
+
+```sh
+python3 kit/tools/registry.py review add FILM --round 4 --verdict FIX --sampled-shots 12
+python3 kit/tools/registry.py review add FILM --round 5 --verdict SHIP \
+  --storyboard-sha256 "$(sqlite3 .motion/registry.db "SELECT sha256 FROM current_documents d JOIN films f ON f.id=d.film_id WHERE f.slug='FILM' AND kind='storyboard'")" \
+  --master-sha256 "$(sha256sum out/FILM.mp4 | cut -d' ' -f1)" \
+  --sampled-shots 12
+python3 kit/tools/registry.py deliver FILM --destination ~/Dropbox/... \
+  --storyboard-sha256 "$STORYBOARD_SHA" --master-sha256 "$MASTER_SHA"
+```
+
+- A `SHIP` requires `--storyboard-sha256`, `--master-sha256` and
+  `--sampled-shots` (at least 1). `--prompt-sha256` is optional; FIX/BLOCK
+  rounds may record any of them.
+- A `SHIP` is refused when the hashes equal an earlier FIX/BLOCK for the same
+  film: re-rolling unchanged content is not a review.
+- `deliver` requires the two hashes and refuses unless they match both the
+  current film (its storyboard document and its master file) and the latest
+  SHIP. `films.document_sha256` and `films.rendered_sha256` carry the current
+  values for `status`.
+- Sampling rule: cover every act (one legible sheet per act) and every
+  fact- or number-bearing shot. `sampled_shots` records the count so a reviewer
+  cannot claim coverage they did not look at.
+- `publication add FILM --platform youtube --url URL [--published-at ISO]`
+  records where a film went; `publication list` reads it back.
+  `status --json --manifest` emits every delivered film with its hashes and
+  publication state, the upload manifest.
+
 ## Setup and the private repository
 
 `setup` creates the workspace and, with `--create-repo`, its private GitHub
@@ -167,10 +207,11 @@ python3 kit/tools/registry.py project add otro-proyecto --root ~/work/otro
 | `project add SLUG --root PATH [--title --repo --upstream]` | Register or update a project root. |
 | `project list` | Projects with their film counts. |
 | `film sync FILM_DIR [--project --episode --language --kit --as-of]` | Upsert a film and read its metrics from `storyboard.json`, `voice/`, `out/check.txt` and `out/*.mix.txt`. Never renders. |
-| `review add FILM_DIR --round N --verdict SHIP\|FIX\|BLOCK [--summary --findings --reviewer]` | Record a verdict; `SHIP` sets the film status to `shipped`. |
-| `deliver FILM_DIR --destination PATH [--note]` | Record a delivery; sets `delivered` if the film was lower. |
+| `review add FILM_DIR --round N --verdict SHIP\|FIX\|BLOCK [--summary --findings --reviewer --storyboard-sha256 --master-sha256 --prompt-sha256 --sampled-shots N]` | Record a verdict bound to the content it saw; `SHIP` requires the hashes and sampled shots and sets the film status to `shipped`. |
+| `deliver FILM_DIR --destination PATH --storyboard-sha256 H --master-sha256 H [--note]` | Record a delivery only when the hashes match the current film and the latest SHIP; sets `delivered` if the film was lower. |
+| `publication add FILM --platform P --url U [--published-at ISO --note]` / `publication list [--project --json]` | Where a film was published. |
 | `run FILM_DIR --stage S --status S [--note]` | Append a pipeline stage result. |
-| `status [--project SLUG] [--json]` | The portfolio table. |
+| `status [--project SLUG] [--json] [--manifest]` | The portfolio table; `--json --manifest` is the upload manifest. |
 | `import-series SLUG --root MOTION_FILMS_ROOT` | Walk `films/series-*` and `series-work/pairs/*.json`; sync films and keep each pair's full JSON in `runs.state_json`. |
 | `import-deliveries SLUG --root SERIES_ROOT` | Match each film to `SERIES_ROOT/<lang>/NN-slug` and record the delivery. |
 | `backup [--to PATH]` | Write a consistent copy with `VACUUM INTO` (default: `registry.db.bak-TIMESTAMP` next to the database); refuses to overwrite. |
@@ -192,9 +233,14 @@ outside any project prints a warning and the build still succeeds.
 - `films` — one row per film folder: episode, language, status
   (`draft` → `built` → `checked` → `delivered` → `shipped`), duration, frames,
   fps, shots, facts, wpm, STT agreement, LUFS, true peak, effects, storyboard
-  hash, kit version and source commit.
-- `reviews` — round, verdict, summary, findings JSON, reviewer.
+  hash, the current storyboard document sha (`document_sha256`), the master
+  file sha (`rendered_sha256`), kit version and source commit.
+- `reviews` — round, verdict, summary, findings JSON, reviewer, and the
+  evidence: `storyboard_sha256`, `master_sha256`, `prompt_sha256`,
+  `sampled_shots`.
 - `deliveries` — destination path and timestamp.
+- `publications` — film, platform, URL, published_at, note; one row per place
+  a film was published.
 - `runs` — stage, status, note and the full state JSON (the pair files).
 - `plan_episodes` — the season plan: code, track (`feature`/`product`), slug,
   title, promise, target seconds and word budgets, beat map, sources, status
@@ -210,10 +256,32 @@ outside any project prints a warning and the build still succeeds.
   film documents. `schemas`/`current_schemas` hold the JSON schemas (plaintext
   — they are small).
 - `knowledge_sources`, `knowledge_chunks`, `knowledge_fts`,
-  `knowledge_embeddings` — the local knowledge base (schema version 7). Sources
+  `knowledge_embeddings` — the local knowledge base (schema version 8). Sources
   are hashed for incremental indexing; chunks feed an FTS5 external-content
   table; embeddings are float32 L2-normalized BLOBs keyed by chunk and model.
   Text stays plain; only document bodies use zlib.
+
+### Two use cases
+
+1. **Source lookup before a claim.** Index the playbooks and the series'
+   source notes once; `kb search "<the thing a fact sheet needs>"` finds the
+   section and its path before a builder writes `facts[]`.
+2. **Reuse search across a season.** Index `series-work/` so a new episode can
+   find the episode that already explained a mechanism, instead of rebuilding
+   the same diagrams.
+
+The playbook and series trees can be indexed together (`--root` repeats):
+
+```sh
+python3 kit/tools/registry.py kb index --project el-contrato \
+  --root ~/motion-films/series-work \
+  --root ~/motion-films/playbooks \
+  --no-embed
+python3 kit/tools/registry.py kb search "register allocation" --mode text
+```
+
+There is no second search engine: markdown is chunked, hashed, stored in
+`knowledge_*` and searched with FTS5 (plus optional `bge-m3` vectors).
 
 ## Project documents
 

@@ -31,6 +31,8 @@ CREATE TABLE IF NOT EXISTS films (
   kit_version TEXT,
   as_of TEXT,
   storyboard_hash TEXT,
+  document_sha256 TEXT,               -- the current storyboard document's sha
+  rendered_sha256 TEXT,               -- sha256 of the delivered master file
   updated_at TEXT NOT NULL,
   UNIQUE (project_id, slug)
 );
@@ -42,8 +44,21 @@ CREATE TABLE IF NOT EXISTS reviews (
   summary TEXT,
   findings_json TEXT,
   reviewer TEXT,
+  storyboard_sha256 TEXT,
+  master_sha256 TEXT,
+  prompt_sha256 TEXT,
+  sampled_shots INTEGER,
   created_at TEXT NOT NULL,
   UNIQUE (film_id, round, verdict)
+);
+CREATE TABLE IF NOT EXISTS publications (
+  id INTEGER PRIMARY KEY,
+  film_id INTEGER NOT NULL REFERENCES films(id) ON DELETE CASCADE,
+  platform TEXT NOT NULL,
+  url TEXT NOT NULL,
+  published_at TEXT NOT NULL,
+  note TEXT,
+  UNIQUE (film_id, platform, url)
 );
 CREATE TABLE IF NOT EXISTS deliveries (
   id INTEGER PRIMARY KEY,
@@ -174,4 +189,5 @@ CREATE TABLE IF NOT EXISTS knowledge_embeddings (
 CREATE INDEX IF NOT EXISTS knowledge_sources_project ON knowledge_sources(project_id, kind);
 CREATE INDEX IF NOT EXISTS knowledge_chunks_source ON knowledge_chunks(source_id, ordinal);
 CREATE INDEX IF NOT EXISTS knowledge_embeddings_model ON knowledge_embeddings(model);
-PRAGMA user_version = 7;
+CREATE INDEX IF NOT EXISTS publications_film ON publications(film_id, platform);
+PRAGMA user_version = 8;

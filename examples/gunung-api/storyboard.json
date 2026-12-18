@@ -5670,6 +5670,9 @@
       "start": 55.0,
       "end": 57.5,
       "caption": "Itulah kenapa",
+      "facts": [
+        "f10"
+      ],
       "teaches": "The bridge: the last caption runs into the first ('Itulah kenapa / gunung api bisa meledak begini').",
       "screen": "The third card grows to the full frame and the camera flies low over a faceted hill on the plain, rising to reveal Merapi with its ash column at exactly the framing and orbit position of frame 0. Caption 'Itulah kenapa'.",
       "camera": "A fly-over: from 50 m above a foreground hill, rising and tilting up to the s01 position (14 km from the summit, 600 m up, 35 mm), the last 0.4 s at frame 0's position and orbit speed.",
