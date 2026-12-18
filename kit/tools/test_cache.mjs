@@ -56,11 +56,11 @@ test("format, fps, segment length and raw all invalidate", () => {
   assert.notEqual(fingerprint({ raw: true }), fingerprint());
 });
 
-test("cues, exports and media are not picture inputs", () => {
-  for (const name of ["cues.json", "storyboard.json", "storyboard.html", "take.mp3", "take.wav", "build.py", ".DS_Store", "out", "storyboard", "node_modules"]) {
+test("cues, exports, reviews, social and media are not picture inputs", () => {
+  for (const name of ["cues.json", "storyboard.json", "storyboard.html", "take.mp3", "take.wav", "build.py", ".DS_Store", "out", "storyboard", "node_modules", "source", "social", "voice", "events.json", "film.md", "subtitles.srt", "words.vtt"]) {
     assert.ok(skipsFilmFile(name), `${name} should be skipped`);
   }
-  for (const name of ["index.html", "film.js", "film.css", "assets", "voice", "picture.png"]) {
+  for (const name of ["index.html", "film.js", "film.css", "assets", "picture.png", "scenes"]) {
     assert.ok(!skipsFilmFile(name), `${name} should be hashed`);
   }
 });

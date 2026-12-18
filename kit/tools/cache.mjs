@@ -7,7 +7,8 @@ import { createHash } from "node:crypto";
 // storyboard is hashed as a document version instead (see below); cues and
 // media feed the sound, not the picture.
 export function skipsFilmFile(name) {
-  return ["out", "storyboard", "node_modules"].includes(name) || /^cues\.|^storyboard\.json$|^storyboard\.html$|\.mp3$|\.wav$|\.py$|^\./.test(name);
+  return ["out", "storyboard", "source", "social", "voice", "node_modules"].includes(name)
+    || /^cues\.|^storyboard\.json$|^storyboard\.html$|^events\.json$|\.mp3$|\.wav$|\.py$|\.md$|\.srt$|\.vtt$|^\./.test(name);
 }
 
 // Hash [name, content] pairs in order: a changed file or a renamed one changes
