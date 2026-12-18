@@ -63,6 +63,15 @@ def backup_db(conn, path, dest=None):
     return dest
 
 
+def _open(path, **options):
+    """A registry connection. busy_timeout comes first: journal_mode itself can
+    wait on another connection."""
+    conn = sqlite3.connect(path, isolation_level=None, **options)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=60000")
+    return conn
+
+
 def connect(path, readonly=False):
     """Open the database. ``readonly`` opens ``mode=ro``: a read never writes, never
     migrates and never seeds, so ``PRAGMA data_version`` is untouched by a read.
@@ -73,10 +82,7 @@ def connect(path, readonly=False):
     if readonly and existed:
         # WAL readers do not wait for a writer and a read-only handle cannot run
         # the DDL, so a `doc list` under a producer's write lock returns at once.
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=60000")
-        return conn
+        return _open(f"file:{path}?mode=ro", uri=True)
     version = 0
     if existed:
         probe = sqlite3.connect(path)
@@ -85,10 +91,7 @@ def connect(path, readonly=False):
         finally:
             probe.close()
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, isolation_level=None)
-    conn.row_factory = sqlite3.Row
-    # busy_timeout first: journal_mode itself can wait on another connection.
-    conn.execute("PRAGMA busy_timeout=60000")
+    conn = _open(path)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
@@ -124,6 +127,21 @@ def _add_missing_columns(conn):
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
 
 
+def _execute_busy(conn, statement):
+    """Run BEGIN or COMMIT, retrying with bounded backoff while another writer
+    holds the database."""
+    delay = BUSY_DELAY
+    for attempt in range(BUSY_RETRIES):
+        try:
+            conn.execute(statement)
+            return
+        except sqlite3.OperationalError as error:
+            if not _is_busy(error) or attempt == BUSY_RETRIES - 1:
+                raise
+            time.sleep(delay)
+            delay *= 2
+
+
 @contextmanager
 def tx(conn, immediate=False):
     """One transaction per command; nested calls join the open one.
@@ -134,28 +152,10 @@ def tx(conn, immediate=False):
     if conn.in_transaction:
         yield
         return
-    delay = BUSY_DELAY
-    for attempt in range(BUSY_RETRIES):
-        try:
-            conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
-            break
-        except sqlite3.OperationalError as error:
-            if not _is_busy(error) or attempt == BUSY_RETRIES - 1:
-                raise
-            time.sleep(delay)
-            delay *= 2
+    _execute_busy(conn, "BEGIN IMMEDIATE" if immediate else "BEGIN")
     try:
         yield
-        delay = BUSY_DELAY
-        for attempt in range(BUSY_RETRIES):
-            try:
-                conn.execute("COMMIT")
-                break
-            except sqlite3.OperationalError as error:
-                if not _is_busy(error) or attempt == BUSY_RETRIES - 1:
-                    raise
-                time.sleep(delay)
-                delay *= 2
+        _execute_busy(conn, "COMMIT")
     except BaseException:
         conn.execute("ROLLBACK")
         raise

@@ -9,21 +9,23 @@ import re
 from pathlib import Path
 
 
-def sha16(path):
+def _sha(path, full=False):
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for block in iter(lambda: f.read(1 << 20), b""):
             h.update(block)
-    return h.hexdigest()[:16]
+    digest = h.hexdigest()
+    return digest if full else digest[:16]
+
+
+def sha16(path):
+    """The short sha the registry uses for a document."""
+    return _sha(path)
 
 
 def sha256_file(path):
     """The full sha256 of a file: the master a review and a delivery name."""
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            h.update(block)
-    return h.hexdigest()
+    return _sha(path, full=True)
 
 
 def number(pattern, text, cast=float):
