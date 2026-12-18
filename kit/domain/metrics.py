@@ -34,15 +34,19 @@ def number(pattern, text, cast=float):
 
 
 def read_film(store, film):
+    """Assemble a film row. For a registered film the documents in SQLite are
+    the source of truth; the compatibility files are read only when the
+    document (or the film row) is absent, so a DB-only film syncs cleanly."""
     film = Path(film).expanduser().resolve()
     row = store.film_id_by_path(str(film))
 
-    def doc(kind):
-        current = store.current_document(row["id"], kind) if row else None
-        return json.loads(current["body"]) if current else None
+    def document(kind):
+        return store.current_document(row["id"], kind) if row else None
 
     sb_path = film / "storyboard.json"
-    sb = json.loads(sb_path.read_text()) if sb_path.exists() else doc("storyboard")
+    storyboard_doc = document("storyboard")
+    sb = json.loads(storyboard_doc["body"]) if storyboard_doc else (
+        json.loads(sb_path.read_text()) if sb_path.exists() else None)
     if not sb:
         raise SystemExit(f"registry: no storyboard document or storyboard.json in {film}")
     slug = film.name
@@ -51,9 +55,15 @@ def read_film(store, film):
     language = m.group(2) if m else sb.get("language")
 
     vpath = film / "voice" / "voice.json"
-    voice = json.loads(vpath.read_text()) if vpath.exists() else (doc("voice") or {})
+    voice_doc = document("voice")
+    voice = json.loads(voice_doc["body"]) if voice_doc else (
+        json.loads(vpath.read_text()) if vpath.exists() else {})
     wpath = film / "voice" / "words.json"
-    words_doc = json.loads(wpath.read_text()) if wpath.exists() else doc("words")
+    words_doc = document("words")
+    if words_doc is not None:
+        words_doc = json.loads(words_doc["body"])
+    elif wpath.exists():
+        words_doc = json.loads(wpath.read_text())
     words = sum(1 for w in (words_doc or {}).get("words", []) if w.get("type", "word") == "word")
     take = voice.get("take") or {}
     take_duration = take.get("duration") or voice.get("duration")
@@ -87,6 +97,7 @@ def read_film(store, film):
         "lufs": lufs,
         "true_peak": peak,
         "effects": effects,
-        "storyboard_hash": sha16(sb_path),
+        "storyboard_hash": storyboard_doc["sha256"] if storyboard_doc else (
+            sha16(sb_path) if sb_path.exists() else None),
         "built": master.exists(),
     }

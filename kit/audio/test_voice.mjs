@@ -15,10 +15,18 @@ test("a take at 10 MiB is refused", () => {
   assert.deepEqual(takeProblems({ duration: 100, bytes: TAKE.bytes - 1, words: 0 }), []);
 });
 
-test("a take under 80% of the words/wpm estimate is truncated", () => {
-  // 100 words at 120 wpm is 50 s; 39 s is 78% of it.
-  assert.ok(takeProblems({ duration: 39, bytes: 1, words: 100, wpm: 120 }).some((line) => /cut off/.test(line)));
-  assert.deepEqual(takeProblems({ duration: 41, bytes: 1, words: 100, wpm: 120 }), []);
+test("a take under the words/wpm floor is truncated", () => {
+  // 100 words at 120 wpm is 50 s; the floor is 70% of it, 35 s.
+  assert.ok(takeProblems({ duration: 34, bytes: 1, words: 100, wpm: 120 }).some((line) => /cut off/.test(line)));
+  assert.deepEqual(takeProblems({ duration: 36, bytes: 1, words: 100, wpm: 120 }), []);
+});
+
+test("fast narration at the gate's fast bound is accepted", () => {
+  // 100 words at 180 wpm is 33.3 s: a 34 s take is fast, not cut off.
+  assert.ok(TAKE.wpm >= 175);
+  assert.ok(TAKE.minRatio <= 0.7);
+  assert.deepEqual(takeProblems({ duration: 34, bytes: 1, words: 100 }), []);
+  assert.ok(takeProblems({ duration: 20, bytes: 1, words: 100 }).some((line) => /cut off/.test(line)));
 });
 
 test("an estimated take needs an explicit acceptance", () => {

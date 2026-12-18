@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS reviews (
   film_id INTEGER NOT NULL REFERENCES films(id) ON DELETE CASCADE,
   round INTEGER NOT NULL,
   verdict TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'visual',  -- visual | listen (a person heard the take)
   summary TEXT,
   findings_json TEXT,
   reviewer TEXT,
@@ -64,6 +65,8 @@ CREATE TABLE IF NOT EXISTS deliveries (
   id INTEGER PRIMARY KEY,
   film_id INTEGER NOT NULL REFERENCES films(id) ON DELETE CASCADE,
   destination TEXT NOT NULL,
+  storyboard_sha256 TEXT,             -- the evidence the delivery was made from
+  master_sha256 TEXT,
   note TEXT,
   delivered_at TEXT NOT NULL,
   UNIQUE (film_id, destination)
@@ -75,7 +78,8 @@ CREATE TABLE IF NOT EXISTS runs (
   status TEXT,
   note TEXT,
   state_json TEXT,
-  created_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,           -- when the stage started
+  finished_at TEXT,                   -- null while it is still running
   UNIQUE (film_id, stage, note)
 );
 CREATE TABLE IF NOT EXISTS documents (
@@ -190,4 +194,4 @@ CREATE INDEX IF NOT EXISTS knowledge_sources_project ON knowledge_sources(projec
 CREATE INDEX IF NOT EXISTS knowledge_chunks_source ON knowledge_chunks(source_id, ordinal);
 CREATE INDEX IF NOT EXISTS knowledge_embeddings_model ON knowledge_embeddings(model);
 CREATE INDEX IF NOT EXISTS publications_film ON publications(film_id, platform);
-PRAGMA user_version = 8;
+PRAGMA user_version = 9;

@@ -4,11 +4,13 @@ transactions and the schema store. Standard library only.
     python3 -m unittest discover -s kit/tools -p 'test_*.py'
 """
 import argparse
+import concurrent.futures
 import contextlib
 import hashlib
 import io
 import json
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -257,7 +259,7 @@ class CompressionTest(RegistryCase):
 
         conn = registry.connect(str(db))
         try:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 8)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], registry.SCHEMA_VERSION)
             row = conn.execute("SELECT body, encoding, sha256 FROM documents").fetchone()
             self.assertEqual(row["encoding"], "zlib")
             self.assertEqual(registry.decompress_body(row["body"]), raw)
@@ -271,7 +273,7 @@ class CompressionTest(RegistryCase):
             conn.close()
             conn = registry.connect(str(db))
             row = conn.execute("SELECT body, encoding, sha256 FROM documents").fetchone()
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 8)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], registry.SCHEMA_VERSION)
             self.assertEqual(bytes(row["body"]), first)
             self.assertEqual(row["sha256"], sha)
             # The explicit sweep is idempotent, and picks up a stray plaintext row.
@@ -298,6 +300,11 @@ class RegistryV8Test(RegistryCase):
 
     def setUp(self):
         super().setUp()
+        # Resolve now: services resolve the path the same way before looking
+        # the film up by path (on macOS /var is a symlink to /private/var).
+        self.film = self.film.resolve()
+        self.conn.execute("UPDATE films SET path=? WHERE id=?",
+                          (str(self.film), self.row["id"]))
         (self.film / "out").mkdir(parents=True)
         self.store = registry.SqliteStore(self.conn)
 
@@ -329,7 +336,7 @@ class RegistryV8Test(RegistryCase):
             self.assertIn("rendered_sha256", films)
             self.assertIn("storyboard_sha256", reviews)
             self.assertIn("sampled_shots", reviews)
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 8)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], registry.SCHEMA_VERSION)
         finally:
             conn.close()
 
@@ -388,6 +395,237 @@ class RegistryV8Test(RegistryCase):
             thread.join(30)
         self.assertFalse(errors, errors)
         self.assertEqual(sorted(results), [(1, False), (1, True)])
+        count = self.conn.execute(
+            "SELECT count(*) FROM documents WHERE film_id=? AND kind='storyboard'",
+            (self.row["id"],)).fetchone()[0]
+        self.assertEqual(count, 1)
+
+    def test_status_on_a_v7_registry_migrates_before_reading(self):
+        legacy = self.root / "legacy-status-v7.db"
+        old = sqlite3.connect(legacy)
+        old.executescript("""
+            CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE, title TEXT,
+              root TEXT NOT NULL, repo_url TEXT, upstream_url TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+            CREATE TABLE films (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, slug TEXT NOT NULL,
+              episode INTEGER, language TEXT, path TEXT NOT NULL, title TEXT, status TEXT NOT NULL DEFAULT 'draft',
+              duration_s REAL, frames INTEGER, fps INTEGER, shots INTEGER, facts INTEGER, wpm REAL,
+              stt_agreement REAL, lufs REAL, true_peak REAL, effects INTEGER, kit_version TEXT, as_of TEXT,
+              storyboard_hash TEXT, updated_at TEXT NOT NULL);
+            CREATE TABLE reviews (id INTEGER PRIMARY KEY, film_id INTEGER NOT NULL, round INTEGER NOT NULL,
+              verdict TEXT NOT NULL, summary TEXT, findings_json TEXT, reviewer TEXT, created_at TEXT NOT NULL,
+              UNIQUE (film_id, round, verdict));
+            CREATE TABLE deliveries (id INTEGER PRIMARY KEY, film_id INTEGER NOT NULL, destination TEXT NOT NULL,
+              note TEXT, delivered_at TEXT NOT NULL, UNIQUE (film_id, destination));
+            INSERT INTO projects (id,slug,title,root,created_at,updated_at) VALUES (1,'demo','Demo','/tmp','x','x');
+            INSERT INTO films (project_id,slug,episode,language,path,title,status,updated_at)
+              VALUES (1,'series-e07-en',7,'en','/tmp/films/series-e07-en','Demo','shipped','x');
+            INSERT INTO reviews (film_id,round,verdict,created_at) VALUES (1,1,'SHIP','x');
+            PRAGMA user_version = 7;
+        """)
+        old.commit()
+        old.close()
+        conn = registry.connect(str(legacy), readonly=True)
+        try:
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], registry.SCHEMA_VERSION)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                registry.cmd_status(conn, argparse.Namespace(project=None, json=True, manifest=True))
+            rows = json.loads(out.getvalue())
+            self.assertEqual([row["slug"] for row in rows], ["series-e07-en"])
+            self.assertFalse(rows[0]["reviewed"])
+        finally:
+            conn.close()
+
+    def test_ship_refuses_a_master_an_earlier_fix_already_flagged(self):
+        # A FIX can name only the master it rejected: a SHIP of that same
+        # master is a re-roll even when it cites another storyboard.
+        self.conn.execute(
+            "INSERT INTO reviews (film_id, round, verdict, master_sha256, created_at) "
+            "VALUES (?, 1, 'FIX', ?, ?)", (self.row["id"], "m" * 64, registry.now()))
+        ship = argparse.Namespace(film=str(self.film), project="demo", round=2, verdict="SHIP",
+                                  summary=None, findings=None, reviewer="test",
+                                  storyboard_sha256="s" * 16, master_sha256="m" * 64,
+                                  prompt_sha256=None, sampled_shots=12)
+        with self.assertRaises(SystemExit):
+            registry.cmd_review_add(self.conn, ship)
+        # A new master is a new build: the SHIP lands.
+        ship.master_sha256 = "n" * 64
+        registry.cmd_review_add(self.conn, ship)
+        # A FIX that named only the storyboard refuses a SHIP of that storyboard.
+        self.conn.execute(
+            "INSERT INTO reviews (film_id, round, verdict, storyboard_sha256, created_at) "
+            "VALUES (?, 3, 'FIX', ?, ?)", (self.row["id"], "t" * 16, registry.now()))
+        ship.round, ship.storyboard_sha256, ship.master_sha256 = 4, "t" * 16, "z" * 64
+        with self.assertRaises(SystemExit):
+            registry.cmd_review_add(self.conn, ship)
+
+    def test_deliver_refuses_when_a_later_fix_follows_the_ship(self):
+        registry.doc_put_raw(self.conn, self.row["id"], "storyboard", json.dumps(self.storyboard()))
+        (self.film / "out" / "series-e07-en.mp4").write_bytes(b"master")
+        storyboard_sha, master_sha = registry.services.film_hashes(self.store, self.film, self.row["id"])
+        registry.cmd_review_add(self.conn, argparse.Namespace(
+            film=str(self.film), project="demo", round=1, verdict="SHIP", summary=None,
+            findings=None, reviewer="test", storyboard_sha256=storyboard_sha,
+            master_sha256=master_sha, prompt_sha256=None, sampled_shots=3))
+        registry.cmd_review_add(self.conn, argparse.Namespace(
+            film=str(self.film), project="demo", round=2, verdict="FIX", summary="same build",
+            findings=None, reviewer="test", storyboard_sha256=storyboard_sha,
+            master_sha256=master_sha, prompt_sha256=None, sampled_shots=None))
+        with self.assertRaises(SystemExit):
+            registry.cmd_deliver(self.conn, argparse.Namespace(
+                film=str(self.film), project="demo", destination=str(self.root / "drop"),
+                note=None, storyboard_sha256=storyboard_sha, master_sha256=master_sha))
+        self.assertEqual(self.store.delivery_count(), 0)
+
+    def test_manifest_marks_only_the_latest_ship_hashes_as_reviewed(self):
+        self.conn.execute(
+            "UPDATE films SET status='delivered', document_sha256=?, rendered_sha256=? WHERE id=?",
+            ("s" * 16, "m" * 64, self.row["id"]))
+
+        def manifest():
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                registry.cmd_status(self.conn, argparse.Namespace(project="demo", json=True, manifest=True))
+            return json.loads(out.getvalue())
+
+        self.assertFalse(manifest()[0]["reviewed"], "a delivered film with no review is not upload-ready")
+        registry.cmd_review_add(self.conn, argparse.Namespace(
+            film=str(self.film), project="demo", round=1, verdict="SHIP", summary=None,
+            findings=None, reviewer="test", storyboard_sha256="s" * 16, master_sha256="m" * 64,
+            prompt_sha256=None, sampled_shots=3))
+        self.assertTrue(manifest()[0]["reviewed"])
+        registry.cmd_review_add(self.conn, argparse.Namespace(
+            film=str(self.film), project="demo", round=2, verdict="SHIP", summary=None,
+            findings=None, reviewer="test", storyboard_sha256="t" * 16, master_sha256="n" * 64,
+            prompt_sha256=None, sampled_shots=3))
+        self.assertFalse(manifest()[0]["reviewed"], "a SHIP for another build does not review this one")
+
+    def test_delivery_stores_the_hashes_it_verified(self):
+        registry.doc_put_raw(self.conn, self.row["id"], "storyboard", json.dumps(self.storyboard()))
+        (self.film / "out" / "series-e07-en.mp4").write_bytes(b"master")
+        storyboard_sha, master_sha = registry.services.film_hashes(self.store, self.film, self.row["id"])
+        registry.cmd_review_add(self.conn, argparse.Namespace(
+            film=str(self.film), project="demo", round=1, verdict="SHIP", summary=None,
+            findings=None, reviewer="test", storyboard_sha256=storyboard_sha,
+            master_sha256=master_sha, prompt_sha256=None, sampled_shots=3))
+        registry.cmd_deliver(self.conn, argparse.Namespace(
+            film=str(self.film), project="demo", destination=str(self.root / "drop"), note=None,
+            storyboard_sha256=storyboard_sha, master_sha256=master_sha))
+        row = self.conn.execute("SELECT * FROM deliveries").fetchone()
+        self.assertEqual((row["storyboard_sha256"], row["master_sha256"]),
+                         (storyboard_sha, master_sha))
+
+    def test_review_kind_records_visual_and_listen(self):
+        args = argparse.Namespace(film=str(self.film), project="demo", round=1, verdict="FIX",
+                                  summary=None, findings=None, reviewer="test",
+                                  storyboard_sha256=None, master_sha256=None,
+                                  prompt_sha256=None, sampled_shots=None)
+        registry.cmd_review_add(self.conn, args)  # no --kind: a visual review
+        args.round, args.kind = 2, "listen"
+        registry.cmd_review_add(self.conn, args)
+        kinds = [row["kind"] for row in self.conn.execute(
+            "SELECT kind FROM reviews ORDER BY round")]
+        self.assertEqual(kinds, ["visual", "listen"])
+
+    def test_a_run_records_start_and_finish_timestamps(self):
+        registry.cmd_run(self.conn, argparse.Namespace(
+            film=str(self.film), project="demo", stage="render", status=None,
+            note="batch-1", start=True, finish=False))
+        row = self.conn.execute("SELECT * FROM runs").fetchone()
+        self.assertEqual(row["status"], "running")
+        self.assertIsNone(row["finished_at"], "a started stage is in flight")
+        started = row["created_at"]
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM runs WHERE finished_at IS NULL").fetchone()[0], 1)
+        registry.cmd_run(self.conn, argparse.Namespace(
+            film=str(self.film), project="demo", stage="render", status="ok",
+            note="batch-1", start=False, finish=True))
+        row = self.conn.execute("SELECT * FROM runs").fetchone()
+        self.assertEqual(row["status"], "ok")
+        self.assertEqual(row["created_at"], started)
+        self.assertIsNotNone(row["finished_at"])
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM runs WHERE finished_at IS NULL").fetchone()[0], 0)
+        # A bare --status is a result: it closes the stage too.
+        registry.cmd_run(self.conn, argparse.Namespace(
+            film=str(self.film), project="demo", stage="check", status="ok",
+            note="plain", start=False, finish=False))
+        self.assertIsNotNone(self.conn.execute(
+            "SELECT finished_at FROM runs WHERE stage='check'").fetchone()["finished_at"])
+        with self.assertRaises(SystemExit):
+            registry.services.run(self.store, str(self.film), "render", None, project="demo")
+
+    def test_film_sync_reads_db_only_documents_without_json_files(self):
+        self.assertFalse((self.film / "storyboard.json").exists())
+        registry.doc_put_raw(self.conn, self.row["id"], "storyboard", json.dumps(self.storyboard()))
+        registry.doc_put_raw(self.conn, self.row["id"], "voice", json.dumps(
+            {"version": 2, "agreement": 0.9, "take": {"duration": 10.0}}))
+        registry.doc_put_raw(self.conn, self.row["id"], "words", json.dumps(
+            {"words": [{"text": "a", "start": 0, "end": 0.1, "type": "word"}] * 20}))
+        result = registry.services.film_sync(self.store, str(self.film), project="demo")
+        row = self.conn.execute("SELECT * FROM films WHERE id=?", (self.row["id"],)).fetchone()
+        self.assertEqual(row["duration_s"], 12.0)
+        self.assertEqual(row["shots"], 1)
+        self.assertEqual(row["wpm"], 120.0)
+        self.assertEqual(row["stt_agreement"], 0.9)
+        document_sha = registry.current_doc(self.conn, self.row["id"], "storyboard")["sha256"]
+        self.assertEqual(row["document_sha256"], document_sha)
+        self.assertEqual(row["storyboard_hash"], document_sha)
+        self.assertEqual(result["status"], "draft")
+
+    def test_film_show_returns_the_orchestration_state(self):
+        registry.doc_put_raw(self.conn, self.row["id"], "storyboard", json.dumps(self.storyboard()))
+        (self.film / "out" / "series-e07-en.mp4").write_bytes(b"master")
+        registry.services.film_sync(self.store, str(self.film), project="demo")
+        storyboard_sha, master_sha = registry.services.film_hashes(self.store, self.film, self.row["id"])
+        registry.cmd_review_add(self.conn, argparse.Namespace(
+            film=str(self.film), project="demo", round=1, verdict="SHIP", summary=None,
+            findings=None, reviewer="test", storyboard_sha256=storyboard_sha,
+            master_sha256=master_sha, prompt_sha256=None, sampled_shots=3, kind="listen"))
+        registry.cmd_deliver(self.conn, argparse.Namespace(
+            film=str(self.film), project="demo", destination=str(self.root / "drop"), note=None,
+            storyboard_sha256=storyboard_sha, master_sha256=master_sha))
+        registry.cmd_publication(self.conn, argparse.Namespace(
+            publication_cmd="add", film=str(self.film), project="demo", platform="youtube",
+            url="https://example.test/e07", published_at=None, note=None))
+        registry.cmd_plan(self.conn, argparse.Namespace(
+            plan_cmd="seed", project="demo", season="season-3"))
+        # Episode 7 of the seeded season is B07; the film has no E07 plan row.
+        registry.services.plan_status(self.store, "B07", "in_progress", project="demo")
+
+        data = registry.services.film_show(self.store, str(self.film), "demo")
+        self.assertEqual(data["slug"], "series-e07-en")
+        self.assertEqual(data["status"], "shipped")
+        self.assertEqual(data["document_sha256"], storyboard_sha)
+        self.assertEqual(data["rendered_sha256"], master_sha)
+        self.assertEqual(data["review"]["verdict"], "SHIP")
+        self.assertEqual(data["review"]["kind"], "listen")
+        self.assertEqual(data["review"]["master_sha256"], master_sha)
+        self.assertEqual(data["delivery"]["destination"], str(self.root / "drop"))
+        self.assertEqual(data["delivery"]["master_sha256"], master_sha)
+        self.assertEqual(data["publication"]["platform"], "youtube")
+        self.assertEqual(data["plan"]["code"], "B07")
+        self.assertEqual(data["plan"]["status"], "in_progress")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            registry.cmd_film_show(self.conn, argparse.Namespace(
+                film=str(self.film), project="demo", json=True))
+        self.assertEqual(json.loads(out.getvalue())["slug"], "series-e07-en")
+
+    def test_two_processes_writing_the_same_document_create_one_version(self):
+        raw = json.dumps(self.storyboard())
+        command = [sys.executable, str(Path(registry.__file__)), "--db", str(self.db),
+                   "doc", "put", str(self.film), "storyboard", "--project", "demo"]
+
+        def put(_):
+            return subprocess.run(command, input=raw, capture_output=True, text=True, timeout=60)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(put, range(2)))
+        self.assertEqual([result.returncode for result in results], [0, 0],
+                         [result.stderr for result in results])
+        self.assertTrue(any("(unchanged)" in result.stdout for result in results),
+                        [result.stdout for result in results])
         count = self.conn.execute(
             "SELECT count(*) FROM documents WHERE film_id=? AND kind='storyboard'",
             (self.row["id"],)).fetchone()[0]

@@ -77,8 +77,18 @@ export function segmentFingerprint({ index, segment = 4, filmFiles = [], engineF
   hash.update(`${format}@${fps}/${segment}${raw ? "raw" : ""}`);
   for (const files of [filmFiles, engineFiles, cssFiles, templateFiles]) updateFiles(hash, files);
   const sb = storyboard ?? {};
-  // Look and template are the whole film's colour and finish, not one shot's.
-  hash.update(stable({ template: sb.template ?? null, look: sb.look ?? null, clock: sb.clock ?? null, seed: sb.seed ?? null }));
+  // Look, template, caption style, subtitles and the act rail are the whole
+  // film's finish, not one shot's: changing any of them changes every frame.
+  const acts = (sb.acts ?? []).map((act) => ({ id: act.id ?? null, title: act.title ?? null, rail: act.rail ?? null }));
+  hash.update(stable({
+    template: sb.template ?? null,
+    look: sb.look ?? null,
+    clock: sb.clock ?? null,
+    seed: sb.seed ?? null,
+    captions: sb.captions ?? null,
+    subtitles: sb.subtitles ?? null,
+    acts,
+  }));
   const from = index * segment;
   const to = from + segment;
   const shots = (sb.shots ?? []).filter((shot) => shot.end > from && shot.start < to);

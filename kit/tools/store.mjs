@@ -14,6 +14,11 @@ import { fileURLToPath } from "node:url";
 // doctor.mjs compares the two.
 const namedKit = process.env.MOTION_KIT ? resolve(process.env.MOTION_KIT) : null;
 const kit = namedKit ? (existsSync(join(namedKit, "kit", "engine", "motion.js")) ? join(namedKit, "kit") : namedKit) : resolve(dirname(fileURLToPath(import.meta.url)), "..");
+// A named kit that does not hold the registry is a broken deployment, not a
+// film without a project: fail here instead of silently falling back to files.
+if (namedKit && !existsSync(join(kit, "tools", "registry.py"))) {
+  throw new Error(`MOTION_KIT (${namedKit}) does not name a kit: ${join(kit, "tools", "registry.py")} is missing; point it at the skill root (the folder holding kit/) or at kit/ itself`);
+}
 const registry = join(kit, "tools", "registry.py");
 
 /** @typedef {"storyboard"|"cues"|"voice"|"words"|"take"} DocumentKind */
@@ -42,8 +47,25 @@ function dbArgs(film) {
   }
 }
 
+// A registered film (one under a project with a .motion/registry.db) is
+// SQLite-only: the database is the source of truth, never a neighbouring JSON.
+// Only a scratch film with no project database at all uses the files.
+export const hasProjectDatabase = (film) => dbArgs(film).length > 0;
+
 function call(args, input, film) {
   return spawnSync("python3", [registry, ...dbArgs(film), ...args], { input, encoding: "utf8" });
+}
+
+function failure(what, result) {
+  const detail = (result.stderr || result.stdout || result.error?.message || `exit ${result.status}`).trim();
+  return new Error(`registry: ${what}: ${detail}`);
+}
+
+// `doc get` fails both for a database error and for a missing document. Only
+// the second is a null: ask the list, which fails too on a database error.
+function missingDocument(film, kind) {
+  const result = call(["doc", "list", film], null, film);
+  return result.status === 0 && !result.stdout.split("\n").some((line) => line.startsWith(`${kind} `));
 }
 
 /**
@@ -54,11 +76,14 @@ function call(args, input, film) {
  * @returns {Document | null}
  */
 export function getDoc(film, kind) {
+  if (!hasProjectDatabase(film)) {
+    const file = join(film, DOC_FILES[kind]);
+    return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : null;
+  }
   const result = call(["doc", "get", film, kind], null, film);
-  if (result.status === 0 && result.stdout.trim()) return JSON.parse(result.stdout);
-  const file = join(film, DOC_FILES[kind]);
-  if (existsSync(file)) return JSON.parse(readFileSync(file, "utf8"));
-  return null;
+  if (result.status === 0) return result.stdout.trim() ? JSON.parse(result.stdout) : null;
+  if (missingDocument(film, kind)) return null;
+  throw failure(`could not read ${kind} for ${film}`, result);
 }
 
 /**
@@ -67,8 +92,9 @@ export function getDoc(film, kind) {
  * @returns {DocMeta | null}
  */
 export function getDocMeta(film, kind) {
+  if (!hasProjectDatabase(film)) return null;
   const result = call(["doc", "list", film], null, film);
-  if (result.status !== 0) return null;
+  if (result.status !== 0) throw failure(`could not list documents for ${film}`, result);
   const line = result.stdout.split("\n").find((row) => row.startsWith(`${kind} `));
   if (!line) return null;
   const [, version, sha] = line.trim().split(/\s+/);
@@ -86,22 +112,20 @@ export function getDocMeta(film, kind) {
  */
 export function putDoc(film, kind, body, { expect, note } = {}) {
   const raw = `${JSON.stringify(body, null, 2)}\n`;
-  const args = ["doc", "put", film, kind];
-  if (expect !== undefined) args.push("--expect-version", String(expect));
-  if (note) args.push("--note", note);
-  const result = call(args, raw, film);
-  if (result.status !== 0) {
-    const error = (result.stderr || "").trim();
-    // A schema or version rejection is a real error: never bless it into a file.
-    if (/does not match its schema|not valid JSON|is at version|expected/i.test(error)) {
-      throw new Error(error);
-    }
-    // No project owns the film yet (a scratch copy, the smoke test): file only.
+  // A scratch film with no project database at all has no other store.
+  if (!hasProjectDatabase(film)) {
     const file = join(film, DOC_FILES[kind]);
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, raw);
     return { version: null, file: true };
   }
+  const args = ["doc", "put", film, kind];
+  if (expect !== undefined) args.push("--expect-version", String(expect));
+  if (note) args.push("--note", note);
+  const result = call(args, raw, film);
+  // SQLite is the only store for a registered film: a schema rejection, a
+  // version conflict or a database error throws. Never write a divergent file.
+  if (result.status !== 0) throw failure(`could not write ${kind} for ${film}`, result);
   const version = Number((result.stdout.match(/\bv(\d+)/) ?? [])[1] ?? 0);
   return { version, file: false };
 }

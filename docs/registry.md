@@ -28,7 +28,7 @@ kit/domain/ports.py      ProjectRepository, FilmRepository, ..., KnowledgeReposi
                          EmbeddingProvider, UnitOfWork
 kit/data/sqlite.py       SqliteStore: every query; connect/tx/default_db
 kit/data/ollama.py       OllamaEmbeddings: local /api/embed adapter
-kit/data/schema.sql      all DDL and the current_* views (user_version = 8)
+kit/data/schema.sql      all DDL and the current_* views (user_version = 9)
 kit/data/seed.py         built-in schemas and the season-3 plan
 ```
 
@@ -49,9 +49,11 @@ migration. The sha256 is computed over the **plaintext** body, so versions,
 
 `connect()` migrates a version-5 database on open: it adds `encoding`,
 compresses every plaintext row in one transaction, and keeps the plaintext
-sha. Schema version 8 adds the review evidence columns, the film state hashes
-and the `publications` table; the DDL and the schema seed run only when
-`user_version < SCHEMA_VERSION`, so opening a current database writes nothing.
+sha. Schema version 8 added the review evidence columns, the film state hashes
+and the `publications` table; version 9 adds `reviews.kind`
+(`visual|listen`), the delivery evidence hashes and `runs.finished_at`. The
+DDL and the schema seed run only when `user_version < SCHEMA_VERSION`, so
+opening a current database writes nothing.
 `CREATE TABLE IF NOT EXISTS` plus an `ALTER TABLE` sweep migrates older
 databases on open without touching existing rows. The same compression sweep
 is explicit and idempotent; `--vacuum` reclaims the pages afterwards (VACUUM
@@ -103,10 +105,12 @@ python3 kit/tools/registry.py schema validate template --file templates/glass/te
 python3 kit/tools/registry.py doc validate FILM
 ```
 
-Every command runs inside one transaction (`BEGIN`/`COMMIT`, `BEGIN IMMEDIATE`
-for document writes); nested calls join the open transaction. A failed import
-or a stale version rolls back whole, leaving no half-written state. `backup`
-and `compress --vacuum` run their `VACUUM` outside a transaction.
+Every write command runs inside one `BEGIN IMMEDIATE` transaction, opened
+before the handler; nested calls (including `doc put`) join it, so the busy
+retry covers the whole command and two producers cannot both insert version 1.
+A failed import or a stale version rolls back whole, leaving no half-written
+state. `backup` and `compress --vacuum` run their `VACUUM` outside a
+transaction.
 
 File copies are **exports**, not sources. `doc export` regenerates them for
 tools that have not been ported yet; `doc verify` compares each file's hash
@@ -128,11 +132,21 @@ python3 kit/tools/registry.py doc export FILM
 python3 kit/tools/registry.py doc verify FILM
 ```
 
-`doc get`, `doc list`, `doc export` and `status` open the database read-only
-(`file:...?mode=ro`). They never run the DDL, the seed or a write transaction,
-so a read during a producer's write leaves `PRAGMA data_version` unchanged and
-returns without waiting on the writer. Writers retry `SQLITE_BUSY` with bounded
-backoff; `doc put` is idempotent, so a retried write creates exactly one version.
+`doc get`, `doc list`, `doc export`, `film show` and `status` open the database
+read-only (`file:...?mode=ro`). They never run the DDL, the seed or a write
+transaction, so a read during a producer's write leaves `PRAGMA data_version`
+unchanged and returns without waiting on the writer. A read command on an older
+schema migrates through a short writable open first and then continues
+read-only, so `status` works on a v7 database. Writers retry `SQLITE_BUSY` with
+bounded backoff; `doc put` is idempotent, so a retried write creates exactly one
+version.
+
+For a film with a project database, `kit/tools/store.mjs` is SQLite-only:
+`getDoc` never falls back to a neighbouring JSON (a missing document is
+`null`, a database error throws) and `putDoc` never writes one. The file
+fallback exists only for a scratch film with no `.motion/registry.db` anywhere
+above it. `MOTION_KIT` that does not name a kit throws at module load instead
+of silently reading files.
 
 ## Review evidence, deliveries and publications
 
@@ -144,26 +158,46 @@ python3 kit/tools/registry.py review add FILM --round 5 --verdict SHIP \
   --storyboard-sha256 "$(sqlite3 .motion/registry.db "SELECT sha256 FROM current_documents d JOIN films f ON f.id=d.film_id WHERE f.slug='FILM' AND kind='storyboard'")" \
   --master-sha256 "$(sha256sum out/FILM.mp4 | cut -d' ' -f1)" \
   --sampled-shots 12
+python3 kit/tools/registry.py review add FILM --round 6 --verdict SHIP --kind listen \
+  --storyboard-sha256 "$STORYBOARD_SHA" --master-sha256 "$MASTER_SHA" --sampled-shots 12
 python3 kit/tools/registry.py deliver FILM --destination ~/Dropbox/... \
   --storyboard-sha256 "$STORYBOARD_SHA" --master-sha256 "$MASTER_SHA"
 ```
 
 - A `SHIP` requires `--storyboard-sha256`, `--master-sha256` and
   `--sampled-shots` (at least 1). `--prompt-sha256` is optional; FIX/BLOCK
-  rounds may record any of them.
-- A `SHIP` is refused when the hashes equal an earlier FIX/BLOCK for the same
-  film: re-rolling unchanged content is not a review.
-- `deliver` requires the two hashes and refuses unless they match both the
-  current film (its storyboard document and its master file) and the latest
-  SHIP. `films.document_sha256` and `films.rendered_sha256` carry the current
-  values for `status`.
+  rounds may record any of them. `--kind visual|listen` says what was reviewed.
+- A `SHIP` is refused when any component both it and an earlier FIX/BLOCK
+  recorded matches — a FIX that named the master refuses a SHIP of that same
+  master even when the storyboard hash differs. Re-rolling unchanged content is
+  not a review.
+- `deliver` requires the two hashes, requires the latest review overall to be a
+  SHIP (a later FIX/BLOCK blocks delivery), and refuses unless they match both
+  the current film (its storyboard document and its master file) and that SHIP.
+  `films.document_sha256` and `films.rendered_sha256` carry the current values,
+  and the delivery row stores the hashes it verified.
 - Sampling rule: cover every act (one legible sheet per act) and every
   fact- or number-bearing shot. `sampled_shots` records the count so a reviewer
   cannot claim coverage they did not look at.
 - `publication add FILM --platform youtube --url URL [--published-at ISO]`
   records where a film went; `publication list` reads it back.
-  `status --json --manifest` emits every delivered film with its hashes and
-  publication state, the upload manifest.
+  `status --json --manifest` emits every delivered film with its hashes,
+  publication state and `reviewed`: true only when the latest SHIP names the
+  current document and master, so an unreviewed build is never upload-ready.
+
+`film show --json` is the orchestration state production resumes from — slug,
+status, current hashes, the latest review (verdict, kind, hashes), the latest
+delivery (destination, hashes), the latest publication and the plan row:
+
+```sh
+python3 kit/tools/registry.py film show FILM --json
+```
+
+Stages recorded in `runs` are `plan`, `storyboard`, `voice`, `render`, `check`,
+`mix`, `deliver` and `publish`. `run --start` writes the row with `created_at`
+and no `finished_at` (in flight); `run --finish --status ok|failed` closes the
+same row with `finished_at`. The database is the only place a pipeline's state
+lives.
 
 ## Setup and the private repository
 
@@ -206,12 +240,13 @@ python3 kit/tools/registry.py project add otro-proyecto --root ~/work/otro
 | `init` | Create the schema (implicit on any other command). |
 | `project add SLUG --root PATH [--title --repo --upstream]` | Register or update a project root. |
 | `project list` | Projects with their film counts. |
-| `film sync FILM_DIR [--project --episode --language --kit --as-of]` | Upsert a film and read its metrics from `storyboard.json`, `voice/`, `out/check.txt` and `out/*.mix.txt`. Never renders. |
-| `review add FILM_DIR --round N --verdict SHIP\|FIX\|BLOCK [--summary --findings --reviewer --storyboard-sha256 --master-sha256 --prompt-sha256 --sampled-shots N]` | Record a verdict bound to the content it saw; `SHIP` requires the hashes and sampled shots and sets the film status to `shipped`. |
+| `film sync FILM_DIR [--project --episode --language --kit --as-of]` | Upsert a film and read its metrics. The documents in SQLite win; `storyboard.json`, `voice/`, `out/check.txt` and `out/*.mix.txt` are only read when the document (or the film row) is absent, so a DB-only film syncs. Never renders. |
+| `film show FILM_DIR [--project] [--json]` | The orchestration state: status, hashes, latest review (verdict/kind/hashes), latest delivery (destination/hashes), latest publication and plan row. Read-only. |
+| `review add FILM_DIR --round N --verdict SHIP\|FIX\|BLOCK [--kind visual\|listen --summary --findings --reviewer --storyboard-sha256 --master-sha256 --prompt-sha256 --sampled-shots N]` | Record a verdict bound to the content it saw; `SHIP` requires the hashes and sampled shots and sets the film status to `shipped`. |
 | `deliver FILM_DIR --destination PATH --storyboard-sha256 H --master-sha256 H [--note]` | Record a delivery only when the hashes match the current film and the latest SHIP; sets `delivered` if the film was lower. |
 | `publication add FILM --platform P --url U [--published-at ISO --note]` / `publication list [--project --json]` | Where a film was published. |
-| `run FILM_DIR --stage S --status S [--note]` | Append a pipeline stage result. |
-| `status [--project SLUG] [--json] [--manifest]` | The portfolio table; `--json --manifest` is the upload manifest. |
+| `run FILM_DIR --stage S (--status S \| --start \| --finish) [--note]` | Record a pipeline stage: `--start` opens it (in flight), `--finish` closes it with `finished_at`. Stage names are listed above. |
+| `status [--project SLUG] [--json] [--manifest]` | The portfolio table; `--json --manifest` is the upload manifest, with `reviewed` bound to the latest SHIP's hashes. |
 | `import-series SLUG --root MOTION_FILMS_ROOT` | Walk `films/series-*` and `series-work/pairs/*.json`; sync films and keep each pair's full JSON in `runs.state_json`. |
 | `import-deliveries SLUG --root SERIES_ROOT` | Match each film to `SERIES_ROOT/<lang>/NN-slug` and record the delivery. |
 | `backup [--to PATH]` | Write a consistent copy with `VACUUM INTO` (default: `registry.db.bak-TIMESTAMP` next to the database); refuses to overwrite. |
@@ -235,13 +270,16 @@ outside any project prints a warning and the build still succeeds.
   fps, shots, facts, wpm, STT agreement, LUFS, true peak, effects, storyboard
   hash, the current storyboard document sha (`document_sha256`), the master
   file sha (`rendered_sha256`), kit version and source commit.
-- `reviews` — round, verdict, summary, findings JSON, reviewer, and the
-  evidence: `storyboard_sha256`, `master_sha256`, `prompt_sha256`,
-  `sampled_shots`.
-- `deliveries` — destination path and timestamp.
+- `reviews` — round, verdict, kind (`visual` or `listen`), summary, findings
+  JSON, reviewer, and the evidence: `storyboard_sha256`, `master_sha256`,
+  `prompt_sha256`, `sampled_shots`.
+- `deliveries` — destination path, the `storyboard_sha256` and
+  `master_sha256` it verified, and timestamp.
 - `publications` — film, platform, URL, published_at, note; one row per place
   a film was published.
-- `runs` — stage, status, note and the full state JSON (the pair files).
+- `runs` — stage, status, note, the full state JSON (the pair files), and the
+  start/finish timestamps: `created_at` and `finished_at` (null while the
+  stage is in flight).
 - `plan_episodes` — the season plan: code, track (`feature`/`product`), slug,
   title, promise, target seconds and word budgets, beat map, sources, status
   (`planned` → `scripted` → `voiced` → `rendered` → `reviewed` → `delivered`)

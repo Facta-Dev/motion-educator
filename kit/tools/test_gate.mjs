@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkStoryboard, claimHasNumber, languageLeak, numberClaims, numberTokens, promiseCounts, visualTexts } from "./storyboard-gate.mjs";
+import { checkStoryboard, claimHasNumber, languageLeak, numberClaims, numberTokens, promiseCounts, statesNumber, statesNumberWord, visualTexts } from "./storyboard-gate.mjs";
 
 const TEMPLATE = { name: "Graphite Glass", status: "ready", defaults: { format: "1920x1080" } };
 const camera = "Wide from the left, a 35 mm lens, the glass panel in focus.";
@@ -124,6 +124,21 @@ caseTest("a spoken number with no fact", (sb) => {
   sb.shots[0].voice = "There are 5 reasons.";
 }, /the spoken line states a number but the shot cites no fact/);
 caseTest("a caption number with no fact", (sb) => { delete sb.shots[1].facts; sb.shots[1].caption = "It scatters 5 times more."; }, /the caption states a number but the shot cites no fact/);
+caseTest("a caption number in words with no fact is a warning", (sb) => { delete sb.shots[1].facts; sb.shots[1].caption = "Four of them."; }, /caption states a number in words/, { kind: "warn" });
+
+test("a caption number in words with a cited fact is not warned", () => {
+  const sb = base();
+  sb.shots[1].caption = "Four of them.";
+  const r = report(sb);
+  assert.ok(!all(r).some((line) => /number in words/.test(line)), all(r).join("\n"));
+});
+
+test("statesNumberWord reads small numbers; statesNumber keeps reading digits", () => {
+  assert.equal(statesNumberWord("Four of them"), true);
+  assert.equal(statesNumberWord("Blue light scatters"), false);
+  assert.equal(statesNumber("Four of them"), false);
+  assert.equal(statesNumber("4 of them"), true);
+});
 caseTest("a caption too long for two lines", (sb) => (sb.shots[1].caption = "x".repeat(105)), /maximum 104/);
 caseTest("a caption read too fast", (sb) => (sb.shots[1].caption = "x".repeat(100)), /characters a second \(maximum 21\)/);
 caseTest("a shot cites a fact that is not in the sheet", (sb) => (sb.shots[1].facts = ["f2"]), /cites fact "f2"/);
@@ -202,6 +217,19 @@ scriptCase("a stiff Indonesian phrase", (sb) => { sb.voice.language = "id"; sb.l
 scriptCase("a caption that repeats the voice", (sb) => { sb.shots[1].voice = "Air scatters blue light far more than red."; sb.shots[1].caption = "Air scatters blue light far more than red."; }, /caption repeats the spoken line/);
 scriptCase("a take that drags", (sb) => {}, /words a minute/, { take: { words: 20, seconds: 20 } });
 scriptCase("a take that does not align", (sb) => {}, /aligned with the take/, { take: { agreement: 0.5 } });
+test("an estimated take is flagged for a review that listened", () => {
+  const sb = narrated();
+  const take = takeFor(sb, { seconds: 10 });
+  take.estimated = true;
+  const r = report(sb, { take });
+  assert.ok(matches(r, /word times were estimated/), all(r).join("\n"));
+});
+test("a transcribed take is not flagged as estimated", () => {
+  const sb = narrated();
+  const take = takeFor(sb, { seconds: 10 });
+  const r = report(sb, { take });
+  assert.ok(!all(r).some((line) => /word times were estimated/.test(line)), all(r).join("\n"));
+});
 test("a take recorded line by line is a warning", () => {
   const sb = narrated();
   const r = report(sb, { take: { version: 1 } });
@@ -309,6 +337,13 @@ test("proper nouns, code and URLs are not language evidence", () => {
   assert.equal(languageLeak("Run npm install with the --save flag", "en"), null);
 });
 
+test("lowercase name particles are not language evidence", () => {
+  assert.equal(languageLeak("A study by de la Cruz", "en"), null);
+  assert.equal(languageLeak("de la Cruz", "en"), null);
+  // Outside a name the same words still mark Spanish prose.
+  assert.equal(languageLeak("de la casa", "en")?.language, "es");
+});
+
 caseTest("a promise that counts a dormant fact", (sb) => {
   sb.facts.push({ id: "f2", claim: "One contract is dormant until renewal.", source: "contract sheet", status: "dormant" });
   sb.promise = "Three contracts, all live, in one picture.";
@@ -349,7 +384,7 @@ caseTest("a proves line over a failed pack", (sb) => {
 
 caseTest("a pass line over a known gap", (sb) => {
   sb.facts[0].pack_status = "known_gap";
-  sb.shots[1].screen = "The self-test passes with zero errors.";
+  sb.shots[1].caption = "The self-test passes with zero errors.";
 }, /claims that it works while fact f1 has pack_status "known_gap"/);
 
 test("a pass line over a passing fact is fine", () => {
@@ -358,6 +393,15 @@ test("a pass line over a passing fact is fine", () => {
   sb.shots[1].caption = "It passes.";
   const r = report(sb);
   assert.deepEqual(r.errors, []);
+});
+
+test("production prose is not a pass claim", () => {
+  const sb = base();
+  sb.facts[0].pack_status = "fail";
+  sb.shots[1].screen = "The camera works as the panel passes out of frame.";
+  sb.shots[1].frames[0].note = "The glass works as a lens and passes the light through.";
+  const r = report(sb);
+  assert.ok(!all(r).some((line) => /claims that it works/.test(line)), all(r).join("\n"));
 });
 
 test("visualTexts reads the screen, the frame notes and the lettering", () => {

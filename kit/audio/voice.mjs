@@ -34,7 +34,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { estimateWordTimes, estimatedGate, joinOffsets, languageCodeFor, performVertex, planActChunks, rateFromMime, takeProblems, transcribeWords } from "./vertex.mjs";
+import { estimateWordTimes, estimatedGate, joinOffsets, languageCodeFor, performVertex, planActChunks, rateFromMime, TAKE, takeProblems, transcribeWords } from "./vertex.mjs";
 import { getDoc, putDoc } from "../tools/store.mjs";
 import { applyTimes, buildTimeline, cutOf, durationBudget, round } from "./timeline.mjs";
 import { cli } from "../tools/cli.mjs";
@@ -250,7 +250,7 @@ function store(takeFile, heard, source) {
   const { written, missed, agreement } = align(heard);
   // The provider caps a take and returns no error; a take at the cap, or far shorter than its words need,
   // is a truncated take. Never cut a film to it.
-  const problems = takeProblems({ duration, bytes, words: written.length, wpm: Number(sb.voice?.wpm ?? 140) });
+  const problems = takeProblems({ duration, bytes, words: written.length, wpm: Number(sb.voice?.wpm ?? TAKE.wpm) });
   if (problems.length) throw new Error(`the take cannot be used:\n  ${problems.join("\n  ")}`);
   const lines = {};
   for (const shot of speaking) {

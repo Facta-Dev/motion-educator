@@ -141,8 +141,10 @@ export async function performVertex({ text, voice = {} }) {
 // ── The take limits ────────────────────────────────────────────────────────
 // Gemini TTS returns a hard-capped take (655.05 s / 10,482,092 bytes in the
 // Season 3 incident) without an error. A take at the cap, or far shorter than
-// the script needs, is a truncated take, never a narration.
-export const TAKE = { seconds: 640, bytes: 10 * 1024 * 1024, minRatio: 0.8, wpm: 140 };
+// the script needs, is a truncated take, never a narration. The floor is
+// measured at 180 wpm, the gate's fast bound: an energetic read at ~175 wpm
+// is legitimate narration, not a cut-off take.
+export const TAKE = { seconds: 640, bytes: 10 * 1024 * 1024, minRatio: 0.7, wpm: 180 };
 
 export function takeProblems({ duration, bytes, words = 0, wpm = TAKE.wpm }) {
   const problems = [];

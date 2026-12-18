@@ -15,6 +15,11 @@ from .metrics import read_film, sha16, sha256_file
 from .validation import validate, validate_doc
 
 STATUS_RANK = {"draft": 0, "built": 1, "checked": 2, "delivered": 3, "shipped": 4}
+# The pipeline stages recorded in `runs`. A stage starts with status "running"
+# (created_at) and finishes with "ok" or "failed" (finished_at); in-flight work
+# is the row whose finished_at is null. Production scripts record a stage with
+# `registry.py run --start` / `run --finish`, never by checking paths.
+STAGES = ("plan", "storyboard", "voice", "render", "check", "mix", "deliver", "publish")
 DOCS = {
     "storyboard": "storyboard.json",
     "cues": "cues.json",
@@ -161,24 +166,31 @@ def film_hashes(store, film_path, film_id=None):
 
 
 def _check_ship_hashes(store, film_id, storyboard_sha256, master_sha256, prompt_sha256):
-    """A SHIP on the content a FIX/BLOCK already refused is a re-roll, not a review."""
-    provided = [(column, value) for column, value in
+    """A SHIP on the content a FIX/BLOCK already refused is a re-roll, not a review.
+
+    Only the components both reviews recorded are compared: an earlier FIX that
+    named the master but not the storyboard still refuses a SHIP of that same
+    master, whatever storyboard hash it cites.
+    """
+    provided = {column: value for column, value in
                 (("storyboard_sha256", storyboard_sha256),
                  ("master_sha256", master_sha256),
-                 ("prompt_sha256", prompt_sha256)) if value]
+                 ("prompt_sha256", prompt_sha256)) if value}
     for earlier in store.reviews_for_film(film_id):
         if earlier["verdict"] not in ("FIX", "BLOCK"):
             continue
-        if all(earlier[column] == value for column, value in provided):
+        shared = {column: earlier[column] for column in provided if earlier[column]}
+        if shared and all(provided[column] == value for column, value in shared.items()):
+            matched = ", ".join(f"{column.removesuffix('_sha256')} {value}" for column, value in shared.items())
             raise SystemExit(
-                f"registry: SHIP refused: the same content was already {earlier['verdict']} "
-                f"in round {earlier['round']} (storyboard {storyboard_sha256}, master {master_sha256}); "
+                f"registry: SHIP refused: the same content ({matched}) was already "
+                f"{earlier['verdict']} in round {earlier['round']}; "
                 "change the film or cite different hashes")
 
 
 def review_add(store, film, round, verdict, summary=None, findings=None,
                reviewer=None, project=None, storyboard_sha256=None, master_sha256=None,
-               prompt_sha256=None, sampled_shots=None):
+               prompt_sha256=None, sampled_shots=None, kind="visual"):
     _, _, row = resolve_film(store, film, project)
     if not row:
         raise SystemExit("registry: sync the film before adding a review")
@@ -197,7 +209,7 @@ def review_add(store, film, round, verdict, summary=None, findings=None,
         findings_text = Path(findings).expanduser().read_text()
     store.upsert_review(row["id"], round, verdict, summary, findings_text, reviewer, now(),
                         storyboard_sha256=storyboard_sha256, master_sha256=master_sha256,
-                        prompt_sha256=prompt_sha256, sampled_shots=sampled_shots)
+                        prompt_sha256=prompt_sha256, sampled_shots=sampled_shots, kind=kind)
     if verdict == "SHIP":
         store.update_film_status(row["id"], "shipped", now())
     return row["slug"], round, verdict
@@ -210,9 +222,15 @@ def deliver(store, film, destination, note=None, project=None, storyboard_sha256
         raise SystemExit("registry: sync the film before recording a delivery")
     if not storyboard_sha256 or not master_sha256:
         raise SystemExit("registry: a delivery needs the evidence: --storyboard-sha256 and --master-sha256")
-    ship = store.latest_review(row["id"], "SHIP")
+    # The latest review overall must be a SHIP: a later FIX/BLOCK on the same
+    # hashes is a rejection, not a note under an older approval.
+    ship = store.latest_review(row["id"])
     if not ship:
         raise SystemExit("registry: deliver needs a SHIP review for this film first")
+    if ship["verdict"] != "SHIP":
+        raise SystemExit(
+            f"registry: the latest review (round {ship['round']}) is {ship['verdict']}; "
+            "review the build and add a new SHIP before delivering")
     current_storyboard, current_master = film_hashes(store, film_path, row["id"])
     if current_storyboard != storyboard_sha256:
         raise SystemExit(
@@ -226,7 +244,8 @@ def deliver(store, film, destination, note=None, project=None, storyboard_sha256
         raise SystemExit(
             f"registry: the latest SHIP (round {ship['round']}) was for storyboard "
             f"{ship['storyboard_sha256']} / master {ship['master_sha256']}; add a SHIP for this build")
-    store.upsert_delivery(row["id"], destination, note, now())
+    store.upsert_delivery(row["id"], destination, note, now(),
+                          storyboard_sha256=storyboard_sha256, master_sha256=master_sha256)
     if STATUS_RANK.get(row["status"], 0) < STATUS_RANK["delivered"]:
         store.update_film_status(row["id"], "delivered", now())
     return row["slug"], destination
@@ -245,16 +264,65 @@ def publication_list(store, project=None):
     return [_row(r) for r in store.publications(project)]
 
 
-def run(store, film, stage, status, note="", project=None):
+def run(store, film, stage, status=None, note="", project=None, start=False, finish=False):
+    """Record a stage. `start` opens it (created_at, no finished_at); `finish`
+    closes the same row with its status and finished_at. Neither is a file
+    check: in-flight work is a runs row with no finished_at."""
     _, _, row = resolve_film(store, film, project)
     if not row:
         raise SystemExit("registry: sync the film before recording a run")
-    store.upsert_run(row["id"], stage, status, note, now())
+    if start and finish:
+        raise SystemExit("registry: a run starts or finishes, not both")
+    if not status and not (start or finish):
+        raise SystemExit("registry: a run needs --status (or --start / --finish)")
+    t = now()
+    if start:
+        status = status or "running"
+        store.upsert_run_state(row["id"], stage, status, note, None, t)
+    elif finish:
+        status = status or "ok"
+        store.upsert_run_state(row["id"], stage, status, note, None, t, finished_at=t)
+    else:
+        # A bare --status records a result, so the stage is closed too.
+        store.upsert_run_state(row["id"], stage, status, note, None, t, finished_at=t)
     return row["slug"], stage, status
 
 
 def status(store, project=None):
     return [_row(r) for r in store.status_rows(project)]
+
+
+def film_show(store, film, project=None):
+    """Everything production needs to resume a film, from the database alone."""
+    _, prow, row = resolve_film(store, film, project)
+    if not row:
+        raise SystemExit("registry: sync the film first")
+    review = _row(store.latest_review(row["id"]))
+    delivery = _row(store.latest_delivery(row["id"]))
+    publication = _row(store.latest_publication(row["id"]))
+    plan = _row(store.plan_episode_for_film(prow["id"], row["slug"], row["episode"]))
+    return {
+        "project": prow["slug"],
+        "slug": row["slug"],
+        "episode": row["episode"],
+        "language": row["language"],
+        "title": row["title"],
+        "path": row["path"],
+        "status": row["status"],
+        "document_sha256": row["document_sha256"],
+        "rendered_sha256": row["rendered_sha256"],
+        "storyboard_hash": row["storyboard_hash"],
+        "updated_at": row["updated_at"],
+        "review": review and {key: review[key] for key in (
+            "round", "verdict", "kind", "storyboard_sha256", "master_sha256",
+            "prompt_sha256", "sampled_shots", "reviewer", "created_at")},
+        "delivery": delivery and {key: delivery[key] for key in (
+            "destination", "storyboard_sha256", "master_sha256", "note", "delivered_at")},
+        "publication": publication and {key: publication[key] for key in (
+            "platform", "url", "note", "published_at")},
+        "plan": plan and {key: plan[key] for key in (
+            "season", "code", "track", "status", "title")},
+    }
 
 
 def import_deliveries(store, slug, root):

@@ -15,6 +15,7 @@ re-read from a pile of pair JSON files.
         --storyboard-sha256 SHA --master-sha256 SHA
     python3 kit/tools/registry.py publication add ~/motion-films/films/series-e19-en --platform youtube --url https://…
     python3 kit/tools/registry.py status --project el-contrato --json --manifest
+    python3 kit/tools/registry.py film show ~/motion-films/films/series-e19-en --json
     python3 kit/tools/registry.py import-series el-contrato --root ~/motion-films
     python3 kit/tools/registry.py kb index --project el-contrato --root ~/motion-films
     python3 kit/tools/registry.py kb search "limiter ceiling" --mode hybrid
@@ -22,9 +23,15 @@ re-read from a pile of pair JSON files.
 The database lives at $MOTION_REGISTRY_DB or ~/.motion-educator/registry.db.
 `--db PATH` overrides it. Only the Python standard library is used.
 
-`film sync` reads what the pipeline already writes: storyboard.json,
-voice/voice.json, voice/words.json, out/check.txt and out/<film>.mix.txt. It
-never renders anything and it is safe to run after every step.
+Stages (`run --stage`) are plan, storyboard, voice, render, check, mix,
+deliver and publish. `run --start` opens a stage (created_at, finished_at
+null: in flight); `run --finish` closes it with its status and finished_at.
+Production reads `film show --json` instead of inferring state from paths.
+
+`film sync` reads the film's documents from SQLite first (storyboard, voice,
+words) and the compatibility files only when they are absent; it also reads
+out/check.txt and out/<film>.mix.txt. It never renders anything and it is safe
+to run after every step.
 
 This file is the CLI adapter: argparse, the composition root and output
 formatting. The SQL lives in `kit/data/`; the application rules live in
@@ -153,7 +160,8 @@ def cmd_review_add(conn, args):
         storyboard_sha256=getattr(args, "storyboard_sha256", None),
         master_sha256=getattr(args, "master_sha256", None),
         prompt_sha256=getattr(args, "prompt_sha256", None),
-        sampled_shots=getattr(args, "sampled_shots", None))
+        sampled_shots=getattr(args, "sampled_shots", None),
+        kind=getattr(args, "kind", "visual"))
     print(f"review {slug} r{round} {verdict}")
 
 
@@ -183,9 +191,22 @@ def cmd_publication(conn, args):
 
 def cmd_run(conn, args):
     slug, stage, status = services.run(
-        _as_store(conn), args.film, args.stage, args.status, note=args.note,
-        project=args.project)
+        _as_store(conn), args.film, args.stage, getattr(args, "status", None), note=args.note,
+        project=args.project, start=getattr(args, "start", False),
+        finish=getattr(args, "finish", False))
     print(f"run {slug} {stage} {status}")
+
+
+def cmd_film_show(conn, args):
+    data = services.film_show(_as_store(conn), args.film, args.project)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=1))
+        return
+    review = data["review"]
+    delivery = data["delivery"]
+    print(f"film {data['slug']} [{data['status']}] review={review['verdict'] if review else '—'} "
+          f"delivery={delivery['destination'] if delivery else '—'} "
+          f"document={data['document_sha256'] or '—'} rendered={data['rendered_sha256'] or '—'}")
 
 
 def cmd_status(conn, args):
@@ -193,7 +214,8 @@ def cmd_status(conn, args):
     if args.json:
         if getattr(args, "manifest", False):
             # An upload manifest from the database: every film that was delivered or shipped, with the
-            # evidence a platform listing needs and whatever has already been published where.
+            # evidence a platform listing needs and whatever has already been published where. A build
+            # is only "reviewed" when the latest SHIP names this exact storyboard and master.
             rows = [
                 {
                     "project": r["project"], "slug": r["slug"], "episode": r["episode"],
@@ -202,6 +224,11 @@ def cmd_status(conn, args):
                     "storyboard_sha256": r["document_sha256"],
                     "master_sha256": r["rendered_sha256"],
                     "published": bool(r["publications"]),
+                    "reviewed": bool(
+                        r["ship_storyboard_sha256"] and r["ship_master_sha256"]
+                        and r["ship_storyboard_sha256"] == r["document_sha256"]
+                        and r["ship_master_sha256"] == r["rendered_sha256"]
+                    ),
                 }
                 for r in rows if r["status"] in ("delivered", "shipped")
             ]
@@ -551,6 +578,11 @@ def build_parser():
     sync.add_argument("--language", choices=["en", "es"])
     sync.add_argument("--kit")
     sync.add_argument("--as-of", dest="as_of")
+    show = fsub.add_parser("show")
+    show.add_argument("film")
+    show.add_argument("--project")
+    show.add_argument("--json", action="store_true",
+                      help="the database state production resumes from: status, hashes, review, delivery, publication, plan")
 
     r = sub.add_parser("review")
     rsub = r.add_subparsers(dest="review_cmd", required=True)
@@ -570,6 +602,8 @@ def build_parser():
                     help="sha256 of the prompt/build inputs, when the round cites one")
     ra.add_argument("--sampled-shots", dest="sampled_shots", type=int,
                     help="how many shots were sampled for the review (required for SHIP)")
+    ra.add_argument("--kind", default="visual", choices=["visual", "listen"],
+                    help="what the review covered: the picture (visual) or the take, heard by a person (listen)")
 
     d = sub.add_parser("deliver")
     d.add_argument("film")
@@ -584,9 +618,16 @@ def build_parser():
     run = sub.add_parser("run")
     run.add_argument("film")
     run.add_argument("--project")
-    run.add_argument("--stage", required=True)
-    run.add_argument("--status", required=True)
+    run.add_argument("--stage", required=True,
+                     help="one of the pipeline stages: " + ", ".join(services.STAGES))
+    run.add_argument("--status",
+                     help="ok, failed or the stage's own status (default: running with --start, ok with --finish)")
     run.add_argument("--note", default="")
+    when = run.add_mutually_exclusive_group()
+    when.add_argument("--start", action="store_true",
+                      help="the stage started now: created_at, no finished_at (in flight)")
+    when.add_argument("--finish", action="store_true",
+                      help="the stage finished now: status and finished_at")
 
     st = sub.add_parser("status")
     st.add_argument("--project")
@@ -745,12 +786,16 @@ def main():
     if args.cmd == "setup" and not args.db and not os.environ.get("MOTION_REGISTRY_DB"):
         args.db = str(Path(args.root).expanduser().resolve() / ".motion" / "registry.db")
     # Reads open mode=ro: no DDL, no seed, no transaction, and data_version is untouched.
-    readonly = args.cmd == "status" or (args.cmd == "doc" and args.doc_cmd in ("get", "list", "export"))
+    readonly = (args.cmd == "status"
+                or (args.cmd == "film" and args.film_cmd == "show")
+                or (args.cmd == "doc" and args.doc_cmd in ("get", "list", "export")))
     conn = connect(args.db or default_db(), readonly=readonly)
     handler = {
         "init": cmd_init,
         "project": lambda c, a: cmd_project_add(c, a) if a.project_cmd == "add" else cmd_project_list(c, a),
-        "film": lambda c, a: cmd_film_add(c, a) if a.film_cmd == "add" else cmd_film_sync(c, a),
+        "film": lambda c, a: (cmd_film_add(c, a) if a.film_cmd == "add"
+                              else cmd_film_show(c, a) if a.film_cmd == "show"
+                              else cmd_film_sync(c, a)),
         "review": cmd_review_add,
         "deliver": cmd_deliver,
         "run": cmd_run,
@@ -771,7 +816,11 @@ def main():
         # VACUUM cannot run inside a transaction; kb index checkpoints per source.
         handler(conn, args)
     else:
-        with SqliteStore(conn).transaction():
+        # IMMEDIATE from the outer transaction: a writer that finds the database
+        # locked retries before it reads, so two producers cannot both insert
+        # version 1. A nested doc_put joins this transaction instead of opening
+        # its own (BEGIN IMMEDIATE inside a deferred one would never run).
+        with SqliteStore(conn).transaction(immediate=True):
             handler(conn, args)
 
 

@@ -29,7 +29,7 @@ kit/domain/ports.py       Protocols: ProjectRepository, FilmRepository,
           ^
           |  implemented structurally by
 kit/data/sqlite.py        SqliteStore: every query; connect/tx/default_db
-kit/data/schema.sql       all DDL and the current_* views (user_version = 8)
+kit/data/schema.sql       all DDL and the current_* views (user_version = 9)
 kit/data/ollama.py        OllamaEmbeddings: POST /api/embed, L2-normalized
 kit/data/seed.py          built-in schemas and the season-3 plan seed
 ```
