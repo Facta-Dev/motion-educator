@@ -48,11 +48,14 @@ class ValidateTest(unittest.TestCase):
         self.assertEqual(registry.validate([{"id": "s01"}], schema), [])
 
 
-class RegistryTest(unittest.TestCase):
+class RegistryCase(unittest.TestCase):
+    """A temporary registry with one project and one film."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        self.conn = registry.connect(str(self.root / "registry.db"))
+        self.db = self.root / "registry.db"
+        self.conn = registry.connect(str(self.db))
         self.conn.execute(
             "INSERT INTO projects (slug,title,root,created_at,updated_at) VALUES ('demo','Demo',?,?,?)",
             (str(self.root), registry.now(), registry.now()))
@@ -72,6 +75,8 @@ class RegistryTest(unittest.TestCase):
         return {"title": title, "duration": 12.0,
                 "shots": [{"id": "s01", "type": "type", "start": 0, "end": 12}]}
 
+
+class RegistryTest(RegistryCase):
     def test_schemas_seeded(self):
         rows = self.conn.execute("SELECT kind FROM current_schemas ORDER BY kind").fetchall()
         self.assertGreaterEqual(len(rows), 6)
@@ -163,30 +168,7 @@ class RegistryTest(unittest.TestCase):
             registry.cmd_doc(self.conn, args)
 
 
-class CompressionTest(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
-        self.conn = registry.connect(str(self.root / "registry.db"))
-        self.conn.execute(
-            "INSERT INTO projects (slug,title,root,created_at,updated_at) VALUES ('demo','Demo',?,?,?)",
-            (str(self.root), registry.now(), registry.now()))
-        self.film = self.root / "films" / "series-e07-en"
-        self.film.mkdir(parents=True)
-        self.conn.execute(
-            """INSERT INTO films (project_id,slug,episode,language,path,title,status,updated_at)
-               VALUES (1,'series-e07-en',7,'en',?,'Demo','draft',?)""",
-            (str(self.film), registry.now()))
-        self.row = self.conn.execute("SELECT * FROM films").fetchone()
-
-    def tearDown(self):
-        self.conn.close()
-        self.tmp.cleanup()
-
-    def storyboard(self, title="Demo"):
-        return {"title": title, "duration": 12.0,
-                "shots": [{"id": "s01", "type": "type", "start": 0, "end": 12}]}
-
+class CompressionTest(RegistryCase):
     def test_compress_decompress_round_trip(self):
         raw = json.dumps({"version": 1, "payload": "abc" * 1000})
         packed = registry.compress_body(raw)
@@ -311,33 +293,13 @@ class CompressionTest(unittest.TestCase):
             conn.close()
 
 
-class RegistryV8Test(unittest.TestCase):
+class RegistryV8Test(RegistryCase):
     """Read-only opens, bounded retries, review evidence and publications."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
-        self.db = self.root / "registry.db"
-        self.conn = registry.connect(str(self.db))
-        self.conn.execute(
-            "INSERT INTO projects (slug,title,root,created_at,updated_at) VALUES ('demo','Demo',?,?,?)",
-            (str(self.root), registry.now(), registry.now()))
-        self.film = self.root / "films" / "series-e07-en"
+        super().setUp()
         (self.film / "out").mkdir(parents=True)
-        self.conn.execute(
-            """INSERT INTO films (project_id,slug,episode,language,path,title,status,updated_at)
-               VALUES (1,'series-e07-en',7,'en',?,'Demo','draft',?)""",
-            (str(self.film), registry.now()))
-        self.row = self.conn.execute("SELECT * FROM films").fetchone()
         self.store = registry.SqliteStore(self.conn)
-
-    def tearDown(self):
-        self.conn.close()
-        self.tmp.cleanup()
-
-    def storyboard(self, title="Demo"):
-        return {"title": title, "duration": 12.0,
-                "shots": [{"id": "s01", "type": "type", "start": 0, "end": 12}]}
 
     def test_schema_v8_columns_and_publications(self):
         reviews = {r["name"] for r in self.conn.execute("PRAGMA table_info(reviews)")}

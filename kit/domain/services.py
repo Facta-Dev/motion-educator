@@ -4,13 +4,12 @@ The functions take a store that satisfies ``kit.domain.ports.RegistryStore``.
 They never import ``sqlite3`` and never contain SQL; printing stays in the CLI
 adapter so output strings have exactly one home.
 """
-import hashlib
 import json
 import os
 import re
 from pathlib import Path
 
-from ..data import now
+from ..data import now, text_sha16
 from ..data.seed import FEATURE_BEATS, PRODUCT_BEATS, SEASON3_PLAN
 from .metrics import read_film, sha16, sha256_file
 from .validation import validate, validate_doc
@@ -324,7 +323,7 @@ def doc_put_raw(store, film_id, kind, raw, note=None, expect=None):
     errors = validate_doc(store, kind, body)
     if errors:
         raise SystemExit(f"registry: {kind} does not match its schema: " + "; ".join(errors[:6]))
-    sha = hashlib.sha256(raw.encode()).hexdigest()[:16]
+    sha = text_sha16(raw)
     with store.transaction(immediate=True):
         cur = store.current_document(film_id, kind)
         if expect is not None and (cur["version"] if cur else 0) != expect:
@@ -462,7 +461,7 @@ def schema_put(store, kind, raw):
         raise SystemExit("registry: a schema must be a JSON object with a 'type'")
     current = store.max_schema_version(kind)
     version = (current["version"] or 0) + 1
-    sha = hashlib.sha256(raw.encode()).hexdigest()[:16]
+    sha = text_sha16(raw)
     store.insert_schema(kind, version, raw, sha, now())
     return version, sha
 
@@ -591,7 +590,7 @@ def plan_set(store, code, project=None, season=None, track=None, slug=None, titl
 # -- project documents ----------------------------------------------------
 
 def pdoc_put_raw(store, project_id, kind, raw, note=None):
-    sha = hashlib.sha256(raw.encode()).hexdigest()[:16]
+    sha = text_sha16(raw)
     with store.transaction(immediate=True):
         cur = store.current_project_document(project_id, kind)
         if cur and cur["sha256"] == sha:

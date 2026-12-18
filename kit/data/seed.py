@@ -1,8 +1,7 @@
 """Built-in document schemas and the season-3 plan seed."""
-import hashlib
 import json
 
-from . import now
+from . import now, text_sha16
 
 SHOT_TYPES = ["type", "object3d", "diagram", "chart", "macro", "wide", "ui", "compare", "recap", "endcard"]
 
@@ -124,8 +123,7 @@ def seed_schemas(store):
     """Insert the built-in schema bodies once; an existing kind is untouched."""
     for kind, schema in BUILTIN_SCHEMAS.items():
         raw = json.dumps(schema, ensure_ascii=False, sort_keys=True)
-        sha = hashlib.sha256(raw.encode()).hexdigest()[:16]
-        store.insert_schema_if_absent(kind, raw, sha, now())
+        store.insert_schema_if_absent(kind, raw, text_sha16(raw), now())
 
 
 FEATURE_BEATS = [

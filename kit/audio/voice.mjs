@@ -66,38 +66,37 @@ const plain = (text) => text.replace(/\[[^\]]*\]/g, " ").replaceAll("*", "").rep
 const tokensOf = (text) => plain(text).split(" ").filter(Boolean);
 const key = (word) => word.normalize("NFKD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
 // One take, a paragraph an act: a new act is a new breath.
-function takeText() {
+function joinShots(textOf) {
   let text = "";
   let act = null;
   for (const shot of speaking) {
     text += text ? (shot.act !== act ? "\n\n" : " ") : "";
-    text += shot.voice.replaceAll("*", "").trim();
+    text += textOf(shot);
     act = shot.act;
   }
+  return text;
+}
+function takeText() {
+  const text = joinShots((shot) => shot.voice.replaceAll("*", "").trim());
   return sb.voice?.direction ? `${sb.voice.direction} ${text}` : text;
 }
 // The text Vertex speaks: no ElevenLabs delivery tags and no direction line (they are not spoken there).
 function vertexTakeText() {
-  let text = "";
-  let act = null;
-  for (const shot of speaking) {
-    text += text ? (shot.act !== act ? "\n\n" : " ") : "";
-    text += shot.voice.replaceAll("*", "").replace(/\[[^\]]*\]/g, " ").replace(/\s+/g, " ").trim();
-    act = shot.act;
-  }
-  return text.trim();
+  return joinShots((shot) => plain(shot.voice)).trim();
 }
 const secondsOf = (file) => Number(execFileSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", file]).toString());
-// Gemini TTS returns raw PCM (audio/L16) or WAV; the film wants one mp3 named take.mp3. It is encoded to a
-// neighbour and renamed, so a failed encode leaves the take that was already there untouched.
+// Gemini TTS returns raw PCM (audio/L16) or WAV; the same ffmpeg input reads either.
+const isWav = (mime) => !mime || /wav/i.test(mime);
+const audioInput = (file, mime) =>
+  isWav(mime) ? ["-i", file] : ["-f", "s16le", "-ar", String(rateFromMime(mime)), "-ac", "1", "-i", file];
+// The film wants one mp3 named take.mp3. It is encoded to a neighbour and renamed, so a failed encode leaves the
+// take that was already there untouched.
 function writeTake({ audio, mime }, outFile) {
   mkdirSync(dir, { recursive: true });
   const scratch = join(dir, `.incoming-take.${process.pid}`);
   const next = join(dir, `.incoming-take.${process.pid}.mp3`);
   writeFileSync(scratch, audio);
-  const wav = !mime || /wav/i.test(mime);
-  const input = wav ? ["-i", scratch] : ["-f", "s16le", "-ar", String(rateFromMime(mime)), "-ac", "1", "-i", scratch];
-  const encoded = spawnSync("ffmpeg", ["-y", "-loglevel", "error", ...input, "-ac", "1", "-ar", "24000", "-c:a", "libmp3lame", "-b:a", "128k", next], { encoding: "utf8" });
+  const encoded = spawnSync("ffmpeg", ["-y", "-loglevel", "error", ...audioInput(scratch, mime), "-ac", "1", "-ar", "24000", "-c:a", "libmp3lame", "-b:a", "128k", next], { encoding: "utf8" });
   if (encoded.status !== 0) {
     rmSync(next, { force: true });
     // The TTS audio was paid for: keep the raw bytes where a person can encode them by hand.
@@ -125,12 +124,10 @@ async function performVertexChunks(outFile) {
     for (const [index, chunk] of chunks.entries()) {
       const performed = await performVertex({ text: chunk.text, voice: sb.voice });
       first ??= performed;
-      const wav = !performed.mime || /wav/i.test(performed.mime);
-      const raw = join(scratch, `raw-${index}.${wav ? "wav" : "pcm"}`);
+      const raw = join(scratch, `raw-${index}.${isWav(performed.mime) ? "wav" : "pcm"}`);
       writeFileSync(raw, performed.audio);
       const out = join(scratch, `chunk-${index}.wav`);
-      const input = wav ? ["-i", raw] : ["-f", "s16le", "-ar", String(rateFromMime(performed.mime)), "-ac", "1", "-i", raw];
-      const encoded = spawnSync("ffmpeg", ["-y", "-loglevel", "error", ...input, "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", out], { encoding: "utf8" });
+      const encoded = spawnSync("ffmpeg", ["-y", "-loglevel", "error", ...audioInput(raw, performed.mime), "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", out], { encoding: "utf8" });
       if (encoded.status !== 0) throw new Error(`could not encode act chunk ${index}: ${(encoded.stderr || "").slice(0, 300)}`);
       parts.push({ file: out, duration: secondsOf(out), acts: chunk.acts, words: chunk.words });
       console.log(`act chunk ${index + 1}/${chunks.length}: ${chunk.acts.join("+")}, ${chunk.words} words, ${parts.at(-1).duration.toFixed(1)} s`);

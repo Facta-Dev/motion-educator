@@ -10,17 +10,20 @@ export function skipsFilmFile(name) {
   return ["out", "storyboard", "node_modules"].includes(name) || /^cues\.|^storyboard\.json$|^storyboard\.html$|\.mp3$|\.wav$|\.py$|^\./.test(name);
 }
 
+// Hash [name, content] pairs in order: a changed file or a renamed one changes
+// the digest.
+const updateFiles = (hash, files) => {
+  for (const [name, content] of files) hash.update(name).update(content);
+  return hash;
+};
+
 // `files` is an ordered list of [name, content] pairs from the film, engine,
 // css and template folders. `storyboard` and `voice` are { version, sha } from
 // the registry, or null when the film has no document (the file is then in
 // `files`). The voice cut changes when captions appear, so it is an input.
 // The components of the key, so --cache-report can say which one changed.
 export function componentHashes({ filmFiles = [], engineFiles = [], cssFiles = [], templateFiles = [], storyboard = null, voice = null, format, fps, segment = 4, raw = false }) {
-  const group = (files) => {
-    const hash = createHash("sha256");
-    for (const [name, content] of files) hash.update(name).update(content);
-    return hash.digest("hex");
-  };
+  const group = (files) => updateFiles(createHash("sha256"), files).digest("hex");
   return {
     film: group(filmFiles),
     engine: group(engineFiles),
@@ -50,8 +53,7 @@ export function changedComponents(before, after) {
 }
 
 export function sourceFingerprint({ files = [], storyboard = null, voice = null, format, fps, segment = 4, raw = false }) {
-  const hash = createHash("sha256");
-  for (const [name, content] of files) hash.update(name).update(content);
+  const hash = updateFiles(createHash("sha256"), files);
   if (storyboard) hash.update(`storyboard:${storyboard.version}:${storyboard.sha}`);
   if (voice) hash.update(`voice:${voice.version}:${voice.sha}`);
   hash.update(`${format}@${fps}/${segment}${raw ? "raw" : ""}`);
@@ -73,9 +75,7 @@ const stable = (value) =>
 export function segmentFingerprint({ index, segment = 4, filmFiles = [], engineFiles = [], cssFiles = [], templateFiles = [], storyboard = null, voice = null, format, fps, raw = false }) {
   const hash = createHash("sha256");
   hash.update(`${format}@${fps}/${segment}${raw ? "raw" : ""}`);
-  for (const files of [filmFiles, engineFiles, cssFiles, templateFiles]) {
-    for (const [name, content] of files) hash.update(name).update(content);
-  }
+  for (const files of [filmFiles, engineFiles, cssFiles, templateFiles]) updateFiles(hash, files);
   const sb = storyboard ?? {};
   // Look and template are the whole film's colour and finish, not one shot's.
   hash.update(stable({ template: sb.template ?? null, look: sb.look ?? null, clock: sb.clock ?? null, seed: sb.seed ?? null }));
