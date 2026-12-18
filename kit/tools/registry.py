@@ -9,9 +9,12 @@ re-read from a pile of pair JSON files.
     python3 kit/tools/registry.py init
     python3 kit/tools/registry.py project add el-contrato --root ~/motion-films --repo https://github.com/Facta-Dev/el-contrato
     python3 kit/tools/registry.py film sync ~/motion-films/films/series-e19-en
-    python3 kit/tools/registry.py review add ~/motion-films/films/series-e19-en --round 4 --verdict SHIP
-    python3 kit/tools/registry.py deliver ~/motion-films/films/series-e19-en --destination "~/Dropbox/…/series/en/19-the-register"
-    python3 kit/tools/registry.py status --project el-contrato
+    python3 kit/tools/registry.py review add ~/motion-films/films/series-e19-en --round 4 --verdict SHIP \\
+        --storyboard-sha256 SHA --master-sha256 SHA --sampled-shots 12
+    python3 kit/tools/registry.py deliver ~/motion-films/films/series-e19-en --destination "~/Dropbox/…/series/en/19-the-register" \\
+        --storyboard-sha256 SHA --master-sha256 SHA
+    python3 kit/tools/registry.py publication add ~/motion-films/films/series-e19-en --platform youtube --url https://…
+    python3 kit/tools/registry.py status --project el-contrato --json --manifest
     python3 kit/tools/registry.py import-series el-contrato --root ~/motion-films
     python3 kit/tools/registry.py kb index --project el-contrato --root ~/motion-films
     python3 kit/tools/registry.py kb search "limiter ceiling" --mode hybrid
@@ -146,14 +149,36 @@ def cmd_film_sync(conn, args):
 def cmd_review_add(conn, args):
     slug, round, verdict = services.review_add(
         _as_store(conn), args.film, args.round, args.verdict, summary=args.summary,
-        findings=args.findings, reviewer=args.reviewer, project=args.project)
+        findings=args.findings, reviewer=args.reviewer, project=args.project,
+        storyboard_sha256=getattr(args, "storyboard_sha256", None),
+        master_sha256=getattr(args, "master_sha256", None),
+        prompt_sha256=getattr(args, "prompt_sha256", None),
+        sampled_shots=getattr(args, "sampled_shots", None))
     print(f"review {slug} r{round} {verdict}")
 
 
 def cmd_deliver(conn, args):
     slug, destination = services.deliver(
-        _as_store(conn), args.film, args.destination, note=args.note, project=args.project)
+        _as_store(conn), args.film, args.destination, note=args.note, project=args.project,
+        storyboard_sha256=getattr(args, "storyboard_sha256", None),
+        master_sha256=getattr(args, "master_sha256", None))
     print(f"delivery {slug} -> {destination}")
+
+
+def cmd_publication(conn, args):
+    store = _as_store(conn)
+    if args.publication_cmd == "add":
+        slug, platform, url = services.publication_add(
+            store, args.film, args.platform, args.url, published_at=args.published_at,
+            note=args.note, project=args.project)
+        print(f"publication {slug} {platform} {url}")
+        return
+    rows = services.publication_list(store, args.project)
+    if getattr(args, "json", False):
+        print(json.dumps(rows, ensure_ascii=False, indent=1))
+        return
+    for r in rows:
+        print(f"{r['project']:<16} {r['film']:<20} {r['platform']:<12} {r['published_at']:<20} {r['url']}")
 
 
 def cmd_run(conn, args):
@@ -166,6 +191,20 @@ def cmd_run(conn, args):
 def cmd_status(conn, args):
     rows = services.status(_as_store(conn), args.project)
     if args.json:
+        if getattr(args, "manifest", False):
+            # An upload manifest from the database: every film that was delivered or shipped, with the
+            # evidence a platform listing needs and whatever has already been published where.
+            rows = [
+                {
+                    "project": r["project"], "slug": r["slug"], "episode": r["episode"],
+                    "language": r["language"], "title": r["title"], "status": r["status"],
+                    "duration_s": r["duration_s"], "path": r["path"],
+                    "storyboard_sha256": r["document_sha256"],
+                    "master_sha256": r["rendered_sha256"],
+                    "published": bool(r["publications"]),
+                }
+                for r in rows if r["status"] in ("delivered", "shipped")
+            ]
         print(json.dumps(rows, ensure_ascii=False, indent=1))
         return
     for r in rows:
@@ -427,13 +466,21 @@ def self_test():
         assert row["wpm"] == 120.0, row["wpm"]
         assert row["status"] == "built", row["status"]
 
+        storyboard_sha, master_sha = services.film_hashes(store, film, row["id"])
         cmd_review_add(conn, argparse.Namespace(film=str(film), project="demo", round=1,
-                                                verdict="SHIP", summary="ok", findings=None, reviewer="test"))
+                                                verdict="SHIP", summary="ok", findings=None, reviewer="test",
+                                                storyboard_sha256=storyboard_sha, master_sha256=master_sha,
+                                                prompt_sha256=None, sampled_shots=1))
         assert store.films()[0]["status"] == "shipped"
 
         cmd_deliver(conn, argparse.Namespace(film=str(film), project="demo",
-                                             destination=str(Path(tmp) / "dropbox"), note=None))
+                                             destination=str(Path(tmp) / "dropbox"), note=None,
+                                             storyboard_sha256=storyboard_sha, master_sha256=master_sha))
         assert store.delivery_count() == 1
+        cmd_publication(conn, argparse.Namespace(publication_cmd="add", film=str(film), project="demo",
+                                                 platform="youtube", url="https://example.test/film",
+                                                 published_at=None, note=None))
+        assert len(store.publications()) == 1
 
         imported, changed = _doc_import(conn, film, row["id"])
         assert (imported, changed) == (3, 3), (imported, changed)
@@ -515,12 +562,24 @@ def build_parser():
     ra.add_argument("--summary")
     ra.add_argument("--findings")
     ra.add_argument("--reviewer")
+    ra.add_argument("--storyboard-sha256", dest="storyboard_sha256",
+                    help="the storyboard document sha the reviewer read (required for SHIP)")
+    ra.add_argument("--master-sha256", dest="master_sha256",
+                    help="sha256 of the master file the reviewer watched (required for SHIP)")
+    ra.add_argument("--prompt-sha256", dest="prompt_sha256",
+                    help="sha256 of the prompt/build inputs, when the round cites one")
+    ra.add_argument("--sampled-shots", dest="sampled_shots", type=int,
+                    help="how many shots were sampled for the review (required for SHIP)")
 
     d = sub.add_parser("deliver")
     d.add_argument("film")
     d.add_argument("--project")
     d.add_argument("--destination", required=True)
     d.add_argument("--note")
+    d.add_argument("--storyboard-sha256", dest="storyboard_sha256",
+                   help="the storyboard hash the SHIP reviewed (required)")
+    d.add_argument("--master-sha256", dest="master_sha256",
+                   help="sha256 of the master file being delivered (required)")
 
     run = sub.add_parser("run")
     run.add_argument("film")
@@ -532,6 +591,22 @@ def build_parser():
     st = sub.add_parser("status")
     st.add_argument("--project")
     st.add_argument("--json", action="store_true")
+    st.add_argument("--manifest", action="store_true",
+                    help="with --json: only delivered films, with the hashes and publication state an upload needs")
+
+    pub = sub.add_parser("publication")
+    pubsub = pub.add_subparsers(dest="publication_cmd", required=True)
+    pa = pubsub.add_parser("add")
+    pa.add_argument("film")
+    pa.add_argument("--project")
+    pa.add_argument("--platform", required=True)
+    pa.add_argument("--url", required=True)
+    pa.add_argument("--published-at", dest="published_at",
+                    help="ISO timestamp (default: now)")
+    pa.add_argument("--note")
+    pl = pubsub.add_parser("list")
+    pl.add_argument("--project")
+    pl.add_argument("--json", action="store_true")
 
     imp = sub.add_parser("import-series")
     imp.add_argument("slug")
@@ -669,7 +744,9 @@ def main():
         return
     if args.cmd == "setup" and not args.db and not os.environ.get("MOTION_REGISTRY_DB"):
         args.db = str(Path(args.root).expanduser().resolve() / ".motion" / "registry.db")
-    conn = connect(args.db or default_db())
+    # Reads open mode=ro: no DDL, no seed, no transaction, and data_version is untouched.
+    readonly = args.cmd == "status" or (args.cmd == "doc" and args.doc_cmd in ("get", "list", "export"))
+    conn = connect(args.db or default_db(), readonly=readonly)
     handler = {
         "init": cmd_init,
         "project": lambda c, a: cmd_project_add(c, a) if a.project_cmd == "add" else cmd_project_list(c, a),
@@ -678,6 +755,7 @@ def main():
         "deliver": cmd_deliver,
         "run": cmd_run,
         "status": cmd_status,
+        "publication": cmd_publication,
         "import-series": cmd_import_series,
         "import-deliveries": cmd_import_deliveries,
         "doc": cmd_doc,
@@ -689,7 +767,7 @@ def main():
         "compress": cmd_compress,
         "kb": cmd_kb,
     }[args.cmd]
-    if args.cmd in ("backup", "compress", "kb"):
+    if readonly or args.cmd in ("backup", "compress", "kb"):
         # VACUUM cannot run inside a transaction; kb index checkpoints per source.
         handler(conn, args)
     else:

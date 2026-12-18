@@ -13,7 +13,7 @@
     "make": "node kit/tools/make.mjs",
     "check": "node kit/tools/check.mjs",
     "test": "node kit/tools/test.mjs",
-    "test:unit": "python3 -m unittest discover -s kit/tools -p 'test_*.py' && node --test kit/tools/test_store.mjs kit/tools/test_gate.mjs kit/tools/test_cache.mjs kit/tools/test_timeline.mjs kit/tools/test_template.mjs kit/tools/test_cli.mjs",
+    "test:unit": "python3 -m unittest discover -s kit/tools -p 'test_*.py' && node --test kit/tools/test_store.mjs kit/tools/test_gate.mjs kit/tools/test_cache.mjs kit/tools/test_timeline.mjs kit/tools/test_template.mjs kit/tools/test_cli.mjs kit/audio/test_voice.mjs",
     "registry": "python3 kit/tools/registry.py"
   },
   "dependencies": {

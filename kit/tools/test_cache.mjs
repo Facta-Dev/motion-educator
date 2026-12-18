@@ -2,7 +2,7 @@
 //   node --test kit/tools/test_cache.mjs
 import test from "node:test";
 import assert from "node:assert/strict";
-import { changedComponents, componentHashes, readComponents, skipsFilmFile, sourceFingerprint, writeComponents } from "./cache.mjs";
+import { changedComponents, componentHashes, readComponents, segmentFingerprint, segmentKeys, skipsFilmFile, sourceFingerprint, staleSegments, wantedSegments, writeComponents } from "./cache.mjs";
 
 const base = {
   files: [
@@ -83,4 +83,134 @@ test("component hashes name the input that changed", () => {
   assert.deepEqual(changedComponents(one, two), ["engine"]);
   assert.deepEqual(readComponents(writeComponents(one)), one);
   assert.deepEqual(changedComponents(one, one), []);
+});
+
+// ── Per-segment keys ───────────────────────────────────────────────────────
+// A 124 s film: one 4 s shot per segment, so shot i only fills segment i.
+function film(seconds = 124) {
+  const shots = [];
+  for (let start = 0; start < seconds; start += 4) {
+    shots.push({
+      id: `s${String(start / 4).padStart(2, "0")}`,
+      type: "type",
+      act: "a1",
+      start,
+      end: Math.min(seconds, start + 4),
+      screen: `Picture at ${start}`,
+      caption: `Line at ${start}`,
+    });
+  }
+  return {
+    standard: 2,
+    duration: seconds,
+    format: "1920x1080",
+    look: { accent: "#ffb90e" },
+    template: "glass",
+    shots,
+  };
+}
+const keysOf = (storyboard, extra = {}) =>
+  segmentKeys({
+    segments: Math.ceil(storyboard.duration / 4),
+    filmFiles: [["film.js", Buffer.from("the film")]],
+    engineFiles: [["motion.js", Buffer.from("engine")]],
+    cssFiles: [],
+    templateFiles: [],
+    storyboard,
+    voice: null,
+    format: "1920x1080",
+    fps: 60,
+    segment: 4,
+    ...extra,
+  });
+const all = (segments) => Array.from({ length: segments }, () => true);
+
+test("a shot change at 60 s only invalidates the segments that show it", () => {
+  const board = film();
+  const before = keysOf(board);
+  const changed = structuredClone(board);
+  changed.shots[15].screen = "A different picture at 60";
+  const after = keysOf(changed);
+  changed.shots.forEach((shot, i) => {
+    assert.equal(after[i] === before[i], i !== 15, `segment ${i} should ${i === 15 ? "change" : "stay the same"}`);
+  });
+});
+
+test("a full run re-renders exactly the segment the changed shot touches", () => {
+  const board = film();
+  const before = keysOf(board);
+  const changed = structuredClone(board);
+  changed.shots[15].screen = "A different picture at 60";
+  const after = keysOf(changed);
+  assert.deepEqual(wantedSegments({ keys: after, stamps: before, files: all(after.length), segment: 4 }), [15]);
+});
+
+test("--only 60-64 renders segment 15 and leaves 0-14 on their old key", () => {
+  const board = film();
+  const before = keysOf(board);
+  const changed = structuredClone(board);
+  changed.shots[15].screen = "A different picture at 60";
+  const after = keysOf(changed);
+  assert.deepEqual(wantedSegments({ keys: after, stamps: before, files: all(after.length), segment: 4, only: [[60, 64]] }), [15]);
+  // Segments 0-14 keep the key they had: the --only render never stamps a segment it did not draw.
+  const legacy = "a-global-source-from-an-old-render";
+  const stamps = after.map((key, i) => (i === 15 ? key : legacy));
+  const stale = staleSegments({ keys: after, stamps, files: all(after.length) });
+  assert.deepEqual(stale, [
+    ...Array.from({ length: 15 }, (_, i) => i),
+    ...Array.from({ length: after.length - 16 }, (_, i) => i + 16),
+  ]);
+  // A full run re-renders exactly those and then the concat guard is clean.
+  assert.deepEqual(wantedSegments({ keys: after, stamps, files: all(after.length), segment: 4 }), stale);
+  assert.deepEqual(staleSegments({ keys: after, stamps: after, files: all(after.length) }), []);
+});
+
+test("a retime into a later segment invalidates the segments it moves", () => {
+  const board = film();
+  const before = keysOf(board);
+  const moved = structuredClone(board);
+  moved.shots[15].start = 61;
+  moved.shots[15].end = 65;
+  moved.shots[16].start = 65;
+  const after = keysOf(moved);
+  assert.notEqual(after[15], before[15]);
+  assert.notEqual(after[16], before[16]);
+  assert.equal(after[14], before[14]);
+});
+
+test("a cache stamped by the old blanket behavior fails the concat guard", () => {
+  const board = film();
+  const keys = keysOf(board);
+  const blanket = sourceFingerprint({
+    files: [["film.js", Buffer.from("the film")], ["motion.js", Buffer.from("engine")]],
+    storyboard: { version: 1, sha: "abc" },
+    format: "1920x1080",
+    fps: 60,
+    segment: 4,
+  });
+  const stale = staleSegments({ keys, stamps: keys.map(() => blanket), files: all(keys.length) });
+  assert.equal(stale.length, keys.length, "a global source stamp must never satisfy a per-segment key");
+  assert.deepEqual(staleSegments({ keys, stamps: keys, files: all(keys.length) }), []);
+});
+
+test("a voice line outside the window does not invalidate other segments", () => {
+  const board = film();
+  const voice = {
+    version: 2,
+    lines: Object.fromEntries(board.shots.map((shot) => [shot.id, { from: shot.start, to: shot.end, words: [[shot.start, shot.end, "word"]] }])),
+    pieces: [{ from: 0, to: 124, at: 0 }],
+  };
+  const before = keysOf(board, { voice });
+  const edited = structuredClone(voice);
+  edited.lines.s15.to = 63;
+  edited.lines.s15.words = [[60, 63, "word"]];
+  const after = keysOf(board, { voice: edited });
+  assert.notEqual(after[15], before[15]);
+  for (let i = 0; i < 15; i++) assert.equal(after[i], before[i], `segment ${i} should not change`);
+});
+
+test("segmentFingerprint is stable across a document rewritten with the same values", () => {
+  const board = film();
+  const reordered = { shots: board.shots.map((shot) => Object.fromEntries(Object.entries(shot).reverse())), ...board };
+  assert.equal(segmentFingerprint({ index: 3, storyboard: board, format: "1920x1080", fps: 60 }), segmentFingerprint({ index: 3, storyboard: reordered, format: "1920x1080", fps: 60 }));
 });

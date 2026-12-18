@@ -2,7 +2,10 @@
 //   node --test kit/tools/test_gate.mjs
 import test from "node:test";
 import assert from "node:assert/strict";
-import { checkStoryboard, claimHasNumber, numberTokens } from "./storyboard-gate.mjs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { checkStoryboard, claimHasNumber, languageLeak, numberClaims, numberTokens, promiseCounts, visualTexts } from "./storyboard-gate.mjs";
 
 const TEMPLATE = { name: "Graphite Glass", status: "ready", defaults: { format: "1920x1080" } };
 const camera = "Wide from the left, a 35 mm lens, the glass panel in focus.";
@@ -280,4 +283,111 @@ test("a screen note longer than the frame budget is a warning", () => {
   sb.shots[1].screen = "x".repeat(601);
   const r = report(sb);
   assert.ok(matches(r, /the "screen" description is 601 characters/), all(r).join("\n"));
+});
+
+// ── Language, fact status and the numbers gate ─────────────────────────────
+caseTest("a Spanish cost row in an English board", (sb) => {
+  sb.shots[1].screen = "Costo total: 40.000 por mes, sin impuestos.";
+}, /the screen looks Spanish in a film written in en \("por"\)/);
+
+caseTest("a Spanish frame note in an English board", (sb) => {
+  sb.shots[1].frames[0].note = "El costo total por mes, sin impuestos.";
+}, /the frame note looks Spanish/);
+
+test("an English line with a borrowed word is not foreign", () => {
+  const leak = languageLeak("The taco al pastor with the pineapple on top", "en");
+  assert.equal(leak, null, JSON.stringify(leak));
+});
+
+test("a Spanish board rejects English visual text", () => {
+  const leak = languageLeak("The cost of the pack with taxes", "es");
+  assert.equal(leak?.language, "en");
+});
+
+test("proper nouns, code and URLs are not language evidence", () => {
+  assert.equal(languageLeak("El Niño data from google.com/maps", "en"), null);
+  assert.equal(languageLeak("Run npm install with the --save flag", "en"), null);
+});
+
+caseTest("a promise that counts a dormant fact", (sb) => {
+  sb.facts.push({ id: "f2", claim: "One contract is dormant until renewal.", source: "contract sheet", status: "dormant" });
+  sb.promise = "Three contracts, all live, in one picture.";
+}, /the promise states a count .*fact f2 is dormant/);
+
+caseTest("a promise that counts a conflicting fact", (sb) => {
+  sb.facts.push({ id: "f2", claim: "The contract count conflicts across sheets.", source: "contract sheet", status: "conflict" });
+  sb.promise = "Two contracts, both settled.";
+}, /the promise states a count .*fact f2 is conflict/);
+
+caseTest("a visual number with no cited fact", (sb) => {
+  sb.shots[2].screen = "A card that reads 'It costs 40.000 a month.'";
+}, /the screen states a number \("40.000"\) but the shot cites no fact/);
+
+caseTest("a frame text number with no cited fact", (sb) => {
+  sb.shots[0].frames[0].draw.push({ label: [200, 200], text: "Save 30 percent" });
+}, /the frame text states a number .*cites no fact/);
+
+test("production numbers in a screen note are not claims", () => {
+  const sb = base();
+  sb.shots[2].screen = "The cassette at 30%, 84 px, centred at y 1240, at 3.2 px per mm.";
+  const r = report(sb);
+  assert.ok(!r.errors.some((line) => /states a number/.test(line)), all(r).join("\n"));
+});
+
+test("version tokens in a visual are not claims", () => {
+  const sb = base();
+  sb.shots[2].screen = "C++20, Qt 6 and ES2015 build the same diagram.";
+  const r = report(sb);
+  assert.ok(!r.errors.some((line) => /states a number/.test(line)), all(r).join("\n"));
+  assert.deepEqual(numberClaims("C++20, Qt 6, ES2015, v1.2.3, 2026-12-15"), ["2026", "12", "15"]);
+});
+
+caseTest("a proves line over a failed pack", (sb) => {
+  sb.facts[0].pack_status = "fail";
+  sb.shots[1].caption = "It proves the pack passes.";
+}, /claims that it works while fact f1 has pack_status "fail"/);
+
+caseTest("a pass line over a known gap", (sb) => {
+  sb.facts[0].pack_status = "known_gap";
+  sb.shots[1].screen = "The self-test passes with zero errors.";
+}, /claims that it works while fact f1 has pack_status "known_gap"/);
+
+test("a pass line over a passing fact is fine", () => {
+  const sb = base();
+  sb.facts[0].pack_status = "pass";
+  sb.shots[1].caption = "It passes.";
+  const r = report(sb);
+  assert.deepEqual(r.errors, []);
+});
+
+test("visualTexts reads the screen, the frame notes and the lettering", () => {
+  const texts = visualTexts({
+    screen: "The panel",
+    frames: [{ note: "A note", draw: [{ label: [1, 2], text: "A word" }, { dot: [1, 2, 3] }] }],
+  });
+  assert.deepEqual(texts, [["screen", "The panel"], ["frame note", "A note"], ["frame text", "A word"]]);
+});
+
+test("promiseCounts reads digits and number words in both languages", () => {
+  assert.deepEqual(promiseCounts("Three contracts in one picture"), ["three", "one"]);
+  assert.deepEqual(promiseCounts("Tres contratos, 3 meses"), ["3", "tres"]);
+});
+
+test("the checked examples still pass the gate", () => {
+  const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+  const examples = join(repo, "examples");
+  // The smoke test (test.mjs) checks the film at the top of each example folder; nested files are assets.
+  const files = readdirSync(examples, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && existsSync(join(examples, entry.name, "storyboard.json")))
+    .map((entry) => join(examples, entry.name, "storyboard.json"));
+  for (const file of files) {
+    const sb = JSON.parse(readFileSync(file, "utf8"));
+    let template = null;
+    if (sb.template) {
+      const asset = join(repo, "templates", sb.template, "template.json");
+      if (existsSync(asset)) template = JSON.parse(readFileSync(asset, "utf8"));
+    }
+    const r = checkStoryboard(sb, { template });
+    assert.deepEqual(r.errors, [], `${file}\n${r.errors.join("\n")}`);
+  }
 });

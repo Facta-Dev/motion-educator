@@ -6680,6 +6680,9 @@
       "start": 50.51,
       "end": 51.57,
       "voice": "That's why",
+      "facts": [
+        "f4"
+      ],
       "teaches": "The bridge: the last words run into the first line, the picture into frame 0.",
       "screen": "The camera slides back left past the proof, the counted 3-4-5 and the square, and settles on section A: the opening figure, the question and the formula, the same picture as frame 0.",
       "motion": "A fast slide left along the board (about 1.1 s, eased), settling exactly on the framing of frame 0 a moment before the cut.",

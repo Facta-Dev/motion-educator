@@ -4,9 +4,10 @@
 //
 // Exit code 1 when something a film needs is missing. Things marked "optional" only limit what you can do.
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const kit = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -24,6 +25,37 @@ const run = (cmd, args) => {
 };
 
 console.log("Motion Educator: environment check");
+// One kit identity: the version and a digest of the tool layer, so two checkouts cannot be mixed silently.
+const kitDigest = (root) => {
+  const hash = createHash("md5");
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.name === "node_modules" || entry.name === "lib" || entry.name === ".DS_Store") continue;
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (entry.isFile()) hash.update(relative(root, path)).update(readFileSync(path));
+    }
+  };
+  walk(root);
+  return hash.digest("hex");
+};
+let version = "?";
+try {
+  version = JSON.parse(readFileSync(join(workspace, "package.json"), "utf8")).version ?? "?";
+} catch {}
+const kitMd5 = kitDigest(kit);
+console.log(`  ok       kit ${version} md5 ${kitMd5}  ${kit}`);
+if (process.env.MOTION_KIT) {
+  const named = resolve(process.env.MOTION_KIT);
+  const namedKit = existsSync(join(named, "kit", "engine", "motion.js")) ? join(named, "kit") : named;
+  if (!existsSync(join(namedKit, "engine", "motion.js"))) {
+    missing(`MOTION_KIT does not name a kit (${named})`, "set MOTION_KIT to the skill root (the folder holding kit/) or to kit/ itself");
+  } else if (kitDigest(namedKit) !== kitMd5) {
+    missing("the kit these tools run from does not match MOTION_KIT", `copy ${namedKit} over ${kit} (new.mjs does when it creates the workspace), or unset MOTION_KIT`);
+  } else {
+    ok("MOTION_KIT", namedKit);
+  }
+}
 const node = Number(process.versions.node.split(".")[0]);
 if (node >= 22) ok("Node", process.versions.node);
 else missing(`Node 22 or newer (this is ${process.versions.node})`, "install Node 22+ (the kit's engines field requires it) from https://nodejs.org or your package manager");

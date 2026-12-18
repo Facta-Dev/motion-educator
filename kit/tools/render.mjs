@@ -24,7 +24,7 @@ import { spawn } from "node:child_process";
 import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { getDoc, getDocMeta } from "./store.mjs";
-import { changedComponents, componentHashes, readComponents, skipsFilmFile, sourceFingerprint, writeComponents } from "./cache.mjs";
+import { changedComponents, componentHashes, readComponents, segmentKeys, skipsFilmFile, sourceFingerprint, staleSegments, wantedSegments, writeComponents } from "./cache.mjs";
 import { readTemplate } from "./template.mjs";
 import { cli } from "./cli.mjs";
 import { createRequire } from "node:module";
@@ -249,20 +249,21 @@ if (has("--serve")) {
     const doc = getDocMeta(film, "storyboard");
     if (!doc && existsSync(join(film, "storyboard.json"))) filmFiles.push(["storyboard.json", readFileSync(join(film, "storyboard.json"))]);
     const voiceDoc = getDocMeta(film, "voice");
+    // The timing of the voice is a picture input: a retime moves the captions. The body, not just its
+    // version, is hashed per segment, so a change at 60 s does not invalidate the first minute.
+    const voiceBody = voiceDoc ? getDoc(film, "voice") : null;
     const components = componentHashes({ filmFiles, engineFiles, cssFiles, templateFiles, storyboard: doc, voice: voiceDoc, format: `${W}x${H}`, fps, segment: SEGMENT, raw: has("--raw") });
     const files = [...filmFiles, ...engineFiles, ...cssFiles, ...templateFiles];
     const source = sourceFingerprint({ files, storyboard: doc, voice: voiceDoc, format: `${W}x${H}`, fps, segment: SEGMENT, raw: has("--raw") });
     const stamp = join(segDir, `source-${fps}.sha`);
-    const unchanged = existsSync(stamp) && readFileSync(stamp, "utf8") === source;
-    const wanted = [];
-    for (let i = 0; i < segments; i++) {
-      // A segment is current when it was made from this source: by its own stamp (written as each segment finishes,
-      // so an interrupted render resumes where it stopped), or by the whole render's stamp (older renders).
-      const own = `${file(i)}.sha`;
-      const current = existsSync(own) ? readFileSync(own, "utf8") === source : unchanged;
-      const touches = only ? only.some(([a, b]) => i * SEGMENT < b && (i + 1) * SEGMENT > a) : has("--force") || !current;
-      if (touches || !existsSync(file(i))) wanted.push(i);
-    }
+    // One key per segment from only the shots and voice timings that overlap it, plus the engine,
+    // look, template and settings (kit/tools/cache.mjs). This is what a segment stamp holds now.
+    // A file-only storyboard is replaced by its shots below, so its whole file is not a key input.
+    const keyFiles = filmFiles.filter(([name]) => name !== "storyboard.json");
+    const keys = segmentKeys({ segments, filmFiles: keyFiles, engineFiles, cssFiles, templateFiles, storyboard: plan, voice: voiceBody, format: `${W}x${H}`, fps, segment: SEGMENT, raw: has("--raw") });
+    const stamps = Array.from({ length: segments }, (_, i) => (existsSync(`${file(i)}.sha`) ? readFileSync(`${file(i)}.sha`, "utf8").trim() : null));
+    const present = Array.from({ length: segments }, (_, i) => existsSync(file(i)));
+    const wanted = wantedSegments({ keys, stamps, files: present, segment: SEGMENT, only, force: has("--force") });
     const metaFile = join(segDir, `source-${fps}.meta`);
     const previous = existsSync(metaFile) ? readComponents(readFileSync(metaFile, "utf8")) : null;
     if (has("--cache-report")) {
@@ -316,16 +317,24 @@ if (has("--serve")) {
           child.stdin.end();
           await done;
           renameSync(part, file(i));
-          writeFileSync(`${file(i)}.sha`, source);
+          // Only the segment this job actually drew is stamped for the current inputs.
+          writeFileSync(`${file(i)}.sha`, keys[i]);
         }
         await browser.close();
       }),
     );
     writeFileSync(stamp, source);
     writeFileSync(metaFile, writeComponents(components));
-    // --only says the change touches only those seconds: the other segments stand for this source too, so a later
-    // run without --only (make.mjs after a fix) reuses them instead of rendering the whole film again.
-    if (only) for (let i = 0; i < segments; i++) if (existsSync(file(i))) writeFileSync(`${file(i)}.sha`, source);
+    // Refuse to splice generations: every segment must have been drawn from the current inputs. --only stamps only
+    // the segments it rendered, so a retime that moves later scenes names them here instead of shipping a mix.
+    const after = Array.from({ length: segments }, (_, i) => (existsSync(`${file(i)}.sha`) ? readFileSync(`${file(i)}.sha`, "utf8").trim() : null));
+    const stale = staleSegments({ keys, stamps: after, files: Array.from({ length: segments }, (_, i) => existsSync(file(i))) });
+    if (stale.length) {
+      throw new Error(
+        `refusing to concat: ${stale.length} segment(s) were not rendered from the current inputs: ` +
+        `${stale.map((i) => `seg-${String(i).padStart(3, "0")}`).join(", ")}. Render them (without --only) and run again.`,
+      );
+    }
     const list = join(segDir, "list.txt");
     writeFileSync(list, Array.from({ length: segments }, (_, i) => `file '${file(i)}'\n`).join(""));
     const picture = flag("--out") ?? join(out, "picture.mp4");

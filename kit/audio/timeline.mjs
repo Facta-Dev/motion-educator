@@ -6,6 +6,20 @@
 // loops runs only a breath past its last word.
 export const round = (n) => Math.round(n * 1000) / 1000;
 
+// The duration budget: what the script is expected to run at the measured pace, against the film's target.
+export function projectedSeconds(words, wpm) {
+  return wpm > 0 ? (words / wpm) * 60 : Infinity;
+}
+
+export function durationBudget({ words, wpm, maxSeconds, waiver = null }) {
+  const projected = projectedSeconds(words, wpm);
+  if (!(maxSeconds > 0) || !Number.isFinite(projected)) {
+    return { projected, maxSeconds, over: false, waived: false, waiver };
+  }
+  const over = projected > maxSeconds;
+  return { projected, maxSeconds, over, waived: over && Boolean(waiver), waiver };
+}
+
 export function cutOf(sb) {
   return { first: 0.15, lead: 0.1, pause: sb.voice?.max_pause ?? 0.75, tail: sb.loop ? 0.3 : 0.9 };
 }

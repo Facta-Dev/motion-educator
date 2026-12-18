@@ -17,6 +17,15 @@ def sha16(path):
     return h.hexdigest()[:16]
 
 
+def sha256_file(path):
+    """The full sha256 of a file: the master a review and a delivery name."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
 def number(pattern, text, cast=float):
     m = re.search(pattern, text or "")
     return cast(m.group(1)) if m else None

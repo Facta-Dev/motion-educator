@@ -11,6 +11,8 @@ import json
 import sqlite3
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -273,7 +275,7 @@ class CompressionTest(unittest.TestCase):
 
         conn = registry.connect(str(db))
         try:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 7)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 8)
             row = conn.execute("SELECT body, encoding, sha256 FROM documents").fetchone()
             self.assertEqual(row["encoding"], "zlib")
             self.assertEqual(registry.decompress_body(row["body"]), raw)
@@ -287,7 +289,7 @@ class CompressionTest(unittest.TestCase):
             conn.close()
             conn = registry.connect(str(db))
             row = conn.execute("SELECT body, encoding, sha256 FROM documents").fetchone()
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 7)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 8)
             self.assertEqual(bytes(row["body"]), first)
             self.assertEqual(row["sha256"], sha)
             # The explicit sweep is idempotent, and picks up a stray plaintext row.
@@ -307,6 +309,207 @@ class CompressionTest(unittest.TestCase):
             self.assertEqual(out.getvalue(), "compress: 0 document(s) compressed\n")
         finally:
             conn.close()
+
+
+class RegistryV8Test(unittest.TestCase):
+    """Read-only opens, bounded retries, review evidence and publications."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.db = self.root / "registry.db"
+        self.conn = registry.connect(str(self.db))
+        self.conn.execute(
+            "INSERT INTO projects (slug,title,root,created_at,updated_at) VALUES ('demo','Demo',?,?,?)",
+            (str(self.root), registry.now(), registry.now()))
+        self.film = self.root / "films" / "series-e07-en"
+        (self.film / "out").mkdir(parents=True)
+        self.conn.execute(
+            """INSERT INTO films (project_id,slug,episode,language,path,title,status,updated_at)
+               VALUES (1,'series-e07-en',7,'en',?,'Demo','draft',?)""",
+            (str(self.film), registry.now()))
+        self.row = self.conn.execute("SELECT * FROM films").fetchone()
+        self.store = registry.SqliteStore(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def storyboard(self, title="Demo"):
+        return {"title": title, "duration": 12.0,
+                "shots": [{"id": "s01", "type": "type", "start": 0, "end": 12}]}
+
+    def test_schema_v8_columns_and_publications(self):
+        reviews = {r["name"] for r in self.conn.execute("PRAGMA table_info(reviews)")}
+        films = {r["name"] for r in self.conn.execute("PRAGMA table_info(films)")}
+        self.assertTrue({"storyboard_sha256", "master_sha256", "prompt_sha256", "sampled_shots"} <= reviews)
+        self.assertTrue({"document_sha256", "rendered_sha256"} <= films)
+        self.assertIn("publications", {r["name"] for r in self.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")})
+
+    def test_v7_database_gains_the_review_and_film_columns(self):
+        legacy = self.root / "legacy-v7.db"
+        old = sqlite3.connect(legacy)
+        old.executescript("""
+            CREATE TABLE films (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL,
+              slug TEXT NOT NULL, path TEXT NOT NULL, updated_at TEXT NOT NULL);
+            CREATE TABLE reviews (id INTEGER PRIMARY KEY, film_id INTEGER NOT NULL,
+              round INTEGER NOT NULL, verdict TEXT NOT NULL, summary TEXT,
+              findings_json TEXT, reviewer TEXT, created_at TEXT NOT NULL);
+            PRAGMA user_version = 7;
+        """)
+        old.close()
+        conn = registry.connect(str(legacy))
+        try:
+            films = {r["name"] for r in conn.execute("PRAGMA table_info(films)")}
+            reviews = {r["name"] for r in conn.execute("PRAGMA table_info(reviews)")}
+            self.assertIn("document_sha256", films)
+            self.assertIn("rendered_sha256", films)
+            self.assertIn("storyboard_sha256", reviews)
+            self.assertIn("sampled_shots", reviews)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 8)
+        finally:
+            conn.close()
+
+    def test_a_read_does_not_change_data_version(self):
+        registry.doc_put_raw(self.conn, self.row["id"], "storyboard", json.dumps(self.storyboard()))
+        ro = registry.connect(str(self.db), readonly=True)
+        try:
+            before = ro.execute("PRAGMA data_version").fetchone()[0]
+            rows = registry.services.doc_list(registry.SqliteStore(ro), self.film, "demo")
+            self.assertEqual([r["kind"] for r in rows], ["storyboard"])
+            after = ro.execute("PRAGMA data_version").fetchone()[0]
+            self.assertEqual(before, after)
+        finally:
+            ro.close()
+
+    def test_a_read_under_a_held_write_lock_returns_without_waiting(self):
+        registry.doc_put_raw(self.conn, self.row["id"], "storyboard", json.dumps(self.storyboard()))
+        writer = registry.connect(str(self.db))
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+            writer.execute(
+                "INSERT INTO deliveries (film_id,destination,delivered_at) VALUES (?,?,?)",
+                (self.row["id"], "/tmp/held", registry.now()))
+            began = time.monotonic()
+            ro = registry.connect(str(self.db), readonly=True)
+            try:
+                rows = registry.services.doc_list(registry.SqliteStore(ro), self.film, "demo")
+            finally:
+                ro.close()
+            waited = time.monotonic() - began
+            self.assertEqual([r["kind"] for r in rows], ["storyboard"])
+            self.assertLess(waited, 2.0, f"a read waited {waited:.2f} s on a write lock")
+        finally:
+            writer.execute("ROLLBACK")
+            writer.close()
+
+    def test_contended_doc_put_creates_exactly_one_version(self):
+        raw = json.dumps(self.storyboard())
+        barrier = threading.Barrier(2)
+        results, errors = [], []
+
+        def put():
+            conn = registry.connect(str(self.db))
+            try:
+                barrier.wait()
+                results.append(registry.doc_put_raw(conn, self.row["id"], "storyboard", raw))
+            except BaseException as error:  # noqa: BLE001 - surfaced below
+                errors.append(error)
+            finally:
+                conn.close()
+
+        threads = [threading.Thread(target=put) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertFalse(errors, errors)
+        self.assertEqual(sorted(results), [(1, False), (1, True)])
+        count = self.conn.execute(
+            "SELECT count(*) FROM documents WHERE film_id=? AND kind='storyboard'",
+            (self.row["id"],)).fetchone()[0]
+        self.assertEqual(count, 1)
+
+    def test_ship_refuses_the_hashes_an_earlier_fix_already_flagged(self):
+        args = argparse.Namespace(film=str(self.film), project="demo", round=1, verdict="FIX",
+                                  summary=None, findings=None, reviewer="test",
+                                  storyboard_sha256="s" * 16, master_sha256="m" * 64,
+                                  prompt_sha256=None, sampled_shots=None)
+        registry.cmd_review_add(self.conn, args)
+        args.round, args.verdict, args.sampled_shots = 2, "SHIP", 12
+        with self.assertRaises(SystemExit):
+            registry.cmd_review_add(self.conn, args)
+        # Different content is a new build: the SHIP lands.
+        args.storyboard_sha256, args.master_sha256 = "t" * 16, "n" * 64
+        registry.cmd_review_add(self.conn, args)
+        verdicts = [r["verdict"] for r in self.store.reviews_for_film(self.row["id"])]
+        self.assertEqual(verdicts, ["FIX", "SHIP"])
+
+    def test_ship_requires_hashes_and_sampled_shots(self):
+        args = argparse.Namespace(film=str(self.film), project="demo", round=1, verdict="SHIP",
+                                  summary=None, findings=None, reviewer="test",
+                                  storyboard_sha256=None, master_sha256=None,
+                                  prompt_sha256=None, sampled_shots=None)
+        with self.assertRaises(SystemExit):
+            registry.cmd_review_add(self.conn, args)
+        args.storyboard_sha256, args.master_sha256, args.sampled_shots = "s" * 16, "m" * 64, 0
+        with self.assertRaises(SystemExit):
+            registry.cmd_review_add(self.conn, args)
+
+    def test_deliver_refuses_a_hash_that_is_not_the_current_film(self):
+        registry.doc_put_raw(self.conn, self.row["id"], "storyboard", json.dumps(self.storyboard()))
+        master = self.film / "out" / "series-e07-en.mp4"
+        master.write_bytes(b"first master")
+        storyboard_sha, master_sha = registry.services.film_hashes(self.store, self.film, self.row["id"])
+        self.assertTrue(storyboard_sha and master_sha)
+        registry.cmd_review_add(self.conn, argparse.Namespace(
+            film=str(self.film), project="demo", round=1, verdict="SHIP", summary=None,
+            findings=None, reviewer="test", storyboard_sha256=storyboard_sha,
+            master_sha256=master_sha, prompt_sha256=None, sampled_shots=3))
+        args = argparse.Namespace(film=str(self.film), project="demo",
+                                  destination=str(self.root / "drop"), note=None,
+                                  storyboard_sha256=storyboard_sha, master_sha256=master_sha)
+        with self.assertRaises(SystemExit):
+            registry.cmd_deliver(self.conn, argparse.Namespace(**{**vars(args), "master_sha256": "0" * 64}))
+        master.write_bytes(b"second master")
+        with self.assertRaises(SystemExit):
+            registry.cmd_deliver(self.conn, args)
+        # The build changed: a new SHIP and its hashes allow the delivery.
+        storyboard_sha, master_sha = registry.services.film_hashes(self.store, self.film, self.row["id"])
+        registry.cmd_review_add(self.conn, argparse.Namespace(
+            film=str(self.film), project="demo", round=2, verdict="SHIP", summary=None,
+            findings=None, reviewer="test", storyboard_sha256=storyboard_sha,
+            master_sha256=master_sha, prompt_sha256=None, sampled_shots=3))
+        registry.cmd_deliver(self.conn, argparse.Namespace(
+            **{**vars(args), "storyboard_sha256": storyboard_sha, "master_sha256": master_sha}))
+        self.assertEqual(self.store.delivery_count(), 1)
+
+    def test_publications_are_recorded_and_listed(self):
+        registry.cmd_publication(self.conn, argparse.Namespace(
+            publication_cmd="add", film=str(self.film), project="demo", platform="youtube",
+            url="https://example.test/a", published_at="2026-12-18T10:00:00Z", note="first"))
+        registry.cmd_publication(self.conn, argparse.Namespace(
+            publication_cmd="add", film=str(self.film), project="demo", platform="youtube",
+            url="https://example.test/a", published_at="2026-12-18T11:00:00Z", note="updated"))
+        registry.cmd_publication(self.conn, argparse.Namespace(
+            publication_cmd="add", film=str(self.film), project="demo", platform="tiktok",
+            url="https://example.test/b", published_at=None, note=None))
+        rows = registry.services.publication_list(self.store, "demo")
+        self.assertEqual(len(rows), 2)
+        youtube = next(r for r in rows if r["platform"] == "youtube")
+        self.assertEqual(youtube["note"], "updated")
+        self.assertEqual(youtube["published_at"], "2026-12-18T11:00:00Z")
+
+    def test_status_json_is_read_only_and_carries_publications(self):
+        self.conn.execute("UPDATE films SET status='delivered' WHERE id=?", (self.row["id"],))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            registry.cmd_status(self.conn, argparse.Namespace(project="demo", json=True, manifest=True))
+        rows = json.loads(out.getvalue())
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["slug"], "series-e07-en")
+        self.assertIn("published", rows[0])
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 
 Adapters only. Everything that touches SQLite lives here:
 
-- `schema.sql` — the whole DDL and the `current_*` views, schema version 7.
+- `schema.sql` — the whole DDL and the `current_*` views, schema version 8.
 - `sqlite.py` — `connect`, `tx`, `default_db`, `backup_db` and `SqliteStore`,
   the adapter that implements the ports in `kit/domain/ports.py`.
 - `ollama.py` — `OllamaEmbeddings`, the local `/api/embed` adapter that
@@ -33,7 +33,7 @@ version-5 database can be migrated. The sha256 is computed over the
 `SqliteStore` decompresses transparently on read and compresses on write;
 callers never see bytes.
 
-`schema.sql` sets `PRAGMA user_version = 7`. `connect()` migrates a version-5
+`schema.sql` sets `PRAGMA user_version = 8`. `connect()` migrates a version-5
 database on open: it adds the `encoding` column and compresses plaintext rows
 in one transaction. The same sweep is available explicitly, and
 `--vacuum` reclaims the freed pages afterwards (VACUUM cannot run inside a

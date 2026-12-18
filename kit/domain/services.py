@@ -12,7 +12,7 @@ from pathlib import Path
 
 from ..data import now
 from ..data.seed import FEATURE_BEATS, PRODUCT_BEATS, SEASON3_PLAN
-from .metrics import read_film, sha16
+from .metrics import read_film, sha16, sha256_file
 from .validation import validate, validate_doc
 
 STATUS_RANK = {"draft": 0, "built": 1, "checked": 2, "delivered": 3, "shipped": 4}
@@ -125,12 +125,14 @@ def film_sync(store, film, project=None, episode=None, language=None, kit=None, 
     status = "built" if data.pop("built") else "draft"
     if existing and STATUS_RANK.get(existing["status"], 0) > STATUS_RANK[status]:
         status = existing["status"]
+    document_sha256, rendered_sha256 = film_hashes(store, film_path, existing["id"] if existing else None)
     store.upsert_film_sync(
         prow["id"], data["slug"], data["episode"], data["language"], data["path"],
         data["title"], status, data["duration_s"], data["frames"], data["fps"],
         data["shots"], data["facts"], data["wpm"], data["stt_agreement"], data["lufs"],
         data["true_peak"], data["effects"], kit, as_of, data["storyboard_hash"], now(),
         STATUS_RANK[status], STATUS_RANK[existing["status"]] if existing else -1,
+        document_sha256=document_sha256, rendered_sha256=rendered_sha256,
     )
     return {
         "slug": data["slug"],
@@ -141,28 +143,107 @@ def film_sync(store, film, project=None, episode=None, language=None, kit=None, 
     }
 
 
+def film_hashes(store, film_path, film_id=None):
+    """The evidence a review binds to: the storyboard document's sha (or the file's
+    when the film has no document yet) and the full sha256 of the master file."""
+    film_path = Path(film_path)
+    doc = store.current_document(film_id, "storyboard") if film_id else None
+    storyboard = doc["sha256"] if doc else None
+    if not storyboard:
+        path = film_path / "storyboard.json"
+        storyboard = sha16(path) if path.exists() else None
+    master = None
+    for rel in (f"out/{film_path.name}.mp4", "out/picture.mp4"):
+        path = film_path / rel
+        if path.exists():
+            master = sha256_file(path)
+            break
+    return storyboard, master
+
+
+def _check_ship_hashes(store, film_id, storyboard_sha256, master_sha256, prompt_sha256):
+    """A SHIP on the content a FIX/BLOCK already refused is a re-roll, not a review."""
+    provided = [(column, value) for column, value in
+                (("storyboard_sha256", storyboard_sha256),
+                 ("master_sha256", master_sha256),
+                 ("prompt_sha256", prompt_sha256)) if value]
+    for earlier in store.reviews_for_film(film_id):
+        if earlier["verdict"] not in ("FIX", "BLOCK"):
+            continue
+        if all(earlier[column] == value for column, value in provided):
+            raise SystemExit(
+                f"registry: SHIP refused: the same content was already {earlier['verdict']} "
+                f"in round {earlier['round']} (storyboard {storyboard_sha256}, master {master_sha256}); "
+                "change the film or cite different hashes")
+
+
 def review_add(store, film, round, verdict, summary=None, findings=None,
-               reviewer=None, project=None):
+               reviewer=None, project=None, storyboard_sha256=None, master_sha256=None,
+               prompt_sha256=None, sampled_shots=None):
     _, _, row = resolve_film(store, film, project)
     if not row:
         raise SystemExit("registry: sync the film before adding a review")
+    if verdict == "SHIP":
+        missing = [name for name, value in
+                   (("--storyboard-sha256", storyboard_sha256),
+                    ("--master-sha256", master_sha256),
+                    ("--sampled-shots", sampled_shots)) if value is None]
+        if missing:
+            raise SystemExit("registry: a SHIP needs the evidence: " + ", ".join(missing))
+        if sampled_shots < 1:
+            raise SystemExit("registry: a SHIP needs --sampled-shots of at least 1")
+        _check_ship_hashes(store, row["id"], storyboard_sha256, master_sha256, prompt_sha256)
     findings_text = None
     if findings:
         findings_text = Path(findings).expanduser().read_text()
-    store.upsert_review(row["id"], round, verdict, summary, findings_text, reviewer, now())
+    store.upsert_review(row["id"], round, verdict, summary, findings_text, reviewer, now(),
+                        storyboard_sha256=storyboard_sha256, master_sha256=master_sha256,
+                        prompt_sha256=prompt_sha256, sampled_shots=sampled_shots)
     if verdict == "SHIP":
         store.update_film_status(row["id"], "shipped", now())
     return row["slug"], round, verdict
 
 
-def deliver(store, film, destination, note=None, project=None):
-    _, _, row = resolve_film(store, film, project)
+def deliver(store, film, destination, note=None, project=None, storyboard_sha256=None,
+            master_sha256=None):
+    film_path, _, row = resolve_film(store, film, project)
     if not row:
         raise SystemExit("registry: sync the film before recording a delivery")
+    if not storyboard_sha256 or not master_sha256:
+        raise SystemExit("registry: a delivery needs the evidence: --storyboard-sha256 and --master-sha256")
+    ship = store.latest_review(row["id"], "SHIP")
+    if not ship:
+        raise SystemExit("registry: deliver needs a SHIP review for this film first")
+    current_storyboard, current_master = film_hashes(store, film_path, row["id"])
+    if current_storyboard != storyboard_sha256:
+        raise SystemExit(
+            f"registry: the storyboard hash does not match the current document "
+            f"(current {current_storyboard or 'none'}); re-review the build before delivering")
+    if current_master != master_sha256:
+        raise SystemExit(
+            f"registry: the master hash does not match the current film "
+            f"(current {current_master or 'none'}); re-review the build before delivering")
+    if ship["storyboard_sha256"] != storyboard_sha256 or ship["master_sha256"] != master_sha256:
+        raise SystemExit(
+            f"registry: the latest SHIP (round {ship['round']}) was for storyboard "
+            f"{ship['storyboard_sha256']} / master {ship['master_sha256']}; add a SHIP for this build")
     store.upsert_delivery(row["id"], destination, note, now())
     if STATUS_RANK.get(row["status"], 0) < STATUS_RANK["delivered"]:
         store.update_film_status(row["id"], "delivered", now())
     return row["slug"], destination
+
+
+def publication_add(store, film, platform, url, published_at=None, note=None, project=None):
+    _, _, row = resolve_film(store, film, project)
+    if not row:
+        raise SystemExit("registry: sync the film before recording a publication")
+    published_at = published_at or now()
+    store.upsert_publication(row["id"], platform, url, published_at, note)
+    return row["slug"], platform, url
+
+
+def publication_list(store, project=None):
+    return [_row(r) for r in store.publications(project)]
 
 
 def run(store, film, stage, status, note="", project=None):

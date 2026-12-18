@@ -13,8 +13,13 @@
 //   node kit/audio/voice.mjs films/NAME --generate --vertex
 //                                                        perform it once with Gemini TTS on Vertex (ADC or
 //                                                        LANDINGS_VERTEX_SA), then time its words with Speech-to-Text
+//   node kit/audio/voice.mjs films/NAME --generate --vertex --chunk-acts
+//                                                        perform a long script a few acts at a time (--chunks 3,
+//                                                        --join 0.35), join the chunks with small silences; the take
+//                                                        records its chunks and joins
 //   node kit/audio/voice.mjs films/NAME --transcribe     time the words of the take already in voice/take.mp3
 //                                                        (no new TTS charge); --estimate-words when STT is unavailable
+//                                                        needs --accept-estimate, which records the guess in the document
 //   node kit/audio/voice.mjs films/NAME --retime         set every shot's start and end in storyboard.json from the take
 //
 // In storyboard.json each speaking shot has "voice": its part of the script, in order. Read one after another the
@@ -27,11 +32,11 @@
 // times are not the take's.
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { estimateWordTimes, languageCodeFor, performVertex, rateFromMime, transcribeWords } from "./vertex.mjs";
+import { estimateWordTimes, estimatedGate, joinOffsets, languageCodeFor, performVertex, planActChunks, rateFromMime, takeProblems, transcribeWords } from "./vertex.mjs";
 import { getDoc, putDoc } from "../tools/store.mjs";
-import { applyTimes, buildTimeline, cutOf, round } from "./timeline.mjs";
+import { applyTimes, buildTimeline, cutOf, durationBudget, round } from "./timeline.mjs";
 import { cli } from "../tools/cli.mjs";
 
 const { args, has, flag } = cli();
@@ -41,8 +46,13 @@ if (!sb) throw new Error("pass the film's folder (the one with its storyboard do
 const dir = join(film, "voice");
 let manifest = getDoc(film, "voice");
 if (manifest && manifest.invalidated) manifest = null;
+let chunked = null;
 const vertex = has("--vertex");
 const estimate = has("--estimate-words");
+const acceptEstimate = has("--accept-estimate");
+if (has("--chunk-acts") && !(has("--generate") && vertex)) {
+  throw new Error("--chunk-acts needs --generate --vertex: it performs one act-sized take at a time on Vertex");
+}
 
 // How the cut sits on the voice (kit/audio/timeline.mjs).
 const cut = cutOf(sb);
@@ -96,6 +106,61 @@ function writeTake({ audio, mime }, outFile) {
   rmSync(scratch, { force: true });
   renameSync(next, outFile);
   return outFile;
+}
+
+// A long script performed a few acts at a time (the provider caps one take
+// near 640 s / 10 MiB and reports no error). Each chunk is one Vertex call;
+// the chunks are joined with small silences and the take records where each
+// sits, so a later reader knows the narration was not performed in one call.
+async function performVertexChunks(outFile) {
+  const chunks = planActChunks(sb, { chunks: Number(flag("--chunks") ?? 3) });
+  if (chunks.length < 2) return null;
+  const joinSeconds = Number(flag("--join") ?? 0.35);
+  const scratch = join(dir, `.chunks-${process.pid}`);
+  rmSync(scratch, { recursive: true, force: true });
+  mkdirSync(scratch, { recursive: true });
+  const parts = [];
+  let first = null;
+  try {
+    for (const [index, chunk] of chunks.entries()) {
+      const performed = await performVertex({ text: chunk.text, voice: sb.voice });
+      first ??= performed;
+      const wav = !performed.mime || /wav/i.test(performed.mime);
+      const raw = join(scratch, `raw-${index}.${wav ? "wav" : "pcm"}`);
+      writeFileSync(raw, performed.audio);
+      const out = join(scratch, `chunk-${index}.wav`);
+      const input = wav ? ["-i", raw] : ["-f", "s16le", "-ar", String(rateFromMime(performed.mime)), "-ac", "1", "-i", raw];
+      const encoded = spawnSync("ffmpeg", ["-y", "-loglevel", "error", ...input, "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", out], { encoding: "utf8" });
+      if (encoded.status !== 0) throw new Error(`could not encode act chunk ${index}: ${(encoded.stderr || "").slice(0, 300)}`);
+      parts.push({ file: out, duration: secondsOf(out), acts: chunk.acts, words: chunk.words });
+      console.log(`act chunk ${index + 1}/${chunks.length}: ${chunk.acts.join("+")}, ${chunk.words} words, ${parts.at(-1).duration.toFixed(1)} s`);
+    }
+    const silence = join(scratch, "silence.wav");
+    let made = spawnSync("ffmpeg", ["-y", "-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono", "-t", String(joinSeconds), "-c:a", "pcm_s16le", silence], { encoding: "utf8" });
+    if (made.status !== 0) throw new Error(`could not make the join silence: ${(made.stderr || "").slice(0, 300)}`);
+    const sequence = [];
+    parts.forEach((part, index) => {
+      if (index) sequence.push(silence);
+      sequence.push(part.file);
+    });
+    const list = join(scratch, "list.txt");
+    writeFileSync(list, `${sequence.map((file) => `file '${file}'`).join("\n")}\n`);
+    const combined = join(scratch, "combined.wav");
+    made = spawnSync("ffmpeg", ["-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", list, "-c:a", "pcm_s16le", combined], { encoding: "utf8" });
+    if (made.status !== 0) throw new Error(`could not join the act chunks: ${(made.stderr || "").slice(0, 300)}`);
+    writeTake({ audio: readFileSync(combined), mime: "audio/wav" }, outFile);
+    const offsets = joinOffsets(parts.map((part) => part.duration), joinSeconds);
+    return {
+      model: first.model,
+      voiceName: first.voiceName,
+      languageCode: first.languageCode,
+      chunks: parts.map((part, index) => ({ acts: part.acts, words: part.words, ...offsets.chunks[index] })),
+      joins: Array.from({ length: Math.max(0, parts.length - 1) }, () => joinSeconds),
+      duration: offsets.duration,
+    };
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 }
 // What makes a take stale: other words, another voice or model, or another provider. Not where the acts fall:
 // that only moves a breath. A Vertex film speaks the stripped text (no tags, no direction), so editing those does
@@ -184,7 +249,12 @@ function align(heard) {
 
 function store(takeFile, heard, source) {
   const duration = Number(execFileSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", takeFile]).toString());
+  const bytes = statSync(takeFile).size;
   const { written, missed, agreement } = align(heard);
+  // The provider caps a take and returns no error; a take at the cap, or far shorter than its words need,
+  // is a truncated take. Never cut a film to it.
+  const problems = takeProblems({ duration, bytes, words: written.length, wpm: Number(sb.voice?.wpm ?? 140) });
+  if (problems.length) throw new Error(`the take cannot be used:\n  ${problems.join("\n  ")}`);
   const lines = {};
   for (const shot of speaking) {
     const mine = written.filter((w) => w.shot === shot.id);
@@ -208,11 +278,22 @@ if (has("--transcribe") || (has("--generate") && vertex)) {
   const takeFile = join(dir, "take.mp3");
   if (has("--generate")) {
     if (sb.voice?.provider !== "vertex") throw new Error('--vertex needs the storyboard to name the provider: "voice": { "provider": "vertex", "voice_id": "Kore", "model": "gemini-2.5-flash-preview-tts", "language": "..." }');
-    const performed = await performVertex({ text: vertexTakeText(), voice: sb.voice });
-    writeTake(performed, takeFile);
+    let performed;
+    if (has("--chunk-acts")) {
+      chunked = await performVertexChunks(takeFile);
+    }
+    if (!chunked) {
+      performed = await performVertex({ text: vertexTakeText(), voice: sb.voice });
+      writeTake(performed, takeFile);
+    } else {
+      performed = chunked;
+    }
     // What this take was performed from, for the recovery path (--transcribe): the manifest is about to be
     // invalidated, and a script edited between the TTS and the word times must not be blessed silently.
-    putDoc(film, "take", { sha: sha(), model: performed.model, voice: performed.voiceName, languageCode: performed.languageCode });
+    putDoc(film, "take", {
+      sha: sha(), model: performed.model, voice: performed.voiceName, languageCode: performed.languageCode,
+      ...(chunked ? { chunks: chunked.chunks, joins: chunked.joins } : {}),
+    });
     // The old cut describes the old take: until the new word times land, there is no manifest to trust.
     putDoc(film, "voice", { version: 0, invalidated: true, sha: sha() });
     manifest = null;
@@ -227,6 +308,9 @@ if (has("--transcribe") || (has("--generate") && vertex)) {
   let heard;
   let estimated = estimate;
   if (estimated) {
+    // A guess between words places the cut but did not hear the take: importing it takes an explicit yes.
+    const refusal = estimatedGate({ estimated, accepted: acceptEstimate });
+    if (refusal) throw new Error(refusal);
     heard = estimateWordTimes(vertexTakeText(), secondsOf(takeFile));
   } else {
     try {
@@ -240,8 +324,13 @@ if (has("--transcribe") || (has("--generate") && vertex)) {
   putDoc(film, "words", { words: heard });
   store(takeFile, heard, estimated ? `${voiceSource}, word times estimated from the script` : `${voiceSource} and Speech-to-Text`);
   if (fromVertex) manifest.provider = "vertex";
+  if (chunked) Object.assign(manifest, { chunks: chunked.chunks, joins: chunked.joins });
   manifest.estimated = estimated;
-  if (estimated) manifest.agreement = null;
+  if (estimated) {
+    manifest.agreement = null;
+    // The document carries the waiver, so a review can see the cut was not heard.
+    manifest.estimated_accepted = acceptEstimate;
+  }
 } else if (has("--generate")) {
   if (sb.voice?.provider === "vertex") throw new Error("this film's voice is on Vertex: run --generate --vertex (or --transcribe)");
   const apiKey = process.env.ELEVENLABS_API_KEY;
@@ -325,9 +414,11 @@ function retime() {
 if (manifest?.version === 2 && has("--retime") && speaking.some((shot) => !manifest.lines[shot.id])) {
   const wordsDoc = getDoc(film, "words");
   if (!wordsDoc) throw new Error("the shots changed since the take and the words document is missing: hand the take back with --take and --words");
-  const kept = { provider: manifest.provider, estimated: manifest.estimated };
+  const kept = { provider: manifest.provider, estimated: manifest.estimated, accepted: manifest.estimated_accepted, chunks: manifest.chunks, joins: manifest.joins };
   store(join(dir, manifest.take.file), parseWords(wordsDoc), manifest.source);
   if (kept.provider) manifest.provider = kept.provider;
+  if (kept.accepted) manifest.estimated_accepted = true;
+  if (kept.chunks) Object.assign(manifest, { chunks: kept.chunks, joins: kept.joins });
   if (kept.estimated) {
     manifest.estimated = true;
     manifest.agreement = null;
@@ -373,6 +464,18 @@ if (!manifest || manifest.version !== 2) {
     if (Math.abs(onDisk - manifest.take.duration) > 0.1) problem(`the take on disk is ${onDisk.toFixed(2)} s, but the manifest describes ${manifest.take.duration.toFixed(2)} s: run --transcribe (or perform it again)`);
   }
   if (manifest.missed?.length) console.log(`        not heard as written (listen to these): ${manifest.missed.slice(0, 16).join(" ")}${manifest.missed.length > 16 ? " ..." : ""}`);
+  // The duration budget: projected from the words at the measured pace, unless a waiver is recorded.
+  const maxSeconds = Number(sb.max_seconds ?? sb.voice?.max_seconds ?? 0);
+  if (maxSeconds > 0) {
+    const measured = words / (spoken / 60);
+    const waiver = sb.budget_waiver ?? sb.voice?.budget_waiver ?? null;
+    const budget = durationBudget({ words, wpm: measured, maxSeconds, waiver });
+    if (budget.over && !budget.waived) {
+      problem(`projected ${budget.projected.toFixed(0)} s at ${measured.toFixed(0)} wpm exceeds the ${maxSeconds} s budget: cut the script, or record a waiver (storyboard "budget_waiver")`);
+    } else if (budget.over) {
+      console.log(`budget: projected ${budget.projected.toFixed(0)} s over ${maxSeconds} s, waived: ${waiver}`);
+    }
+  }
   if (manifest.agreement != null && manifest.agreement < 0.8) problem("less than 80% of the script was heard as written: the take may have gone wrong, or the word times belong to another take");
   if (!manifest.pieces) problem("the take has not been cut: run --retime");
   else {
