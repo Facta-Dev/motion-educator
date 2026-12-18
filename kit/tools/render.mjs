@@ -23,7 +23,7 @@
 import { spawn } from "node:child_process";
 import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { getDoc, getDocMeta } from "./store.mjs";
+import { getDoc, getDocMeta, hasProjectDatabase } from "./store.mjs";
 import { changedComponents, componentHashes, readComponents, segmentKeys, skipsFilmFile, sourceFingerprint, staleSegments, wantedSegments, writeComponents } from "./cache.mjs";
 import { readTemplate } from "./template.mjs";
 import { cli } from "./cli.mjs";
@@ -247,7 +247,9 @@ if (has("--serve")) {
     walk(join(workspace, "kit", "css"), () => false, cssFiles);
     if (plan.template) walk(join(workspace, "templates", plan.template), () => false, templateFiles);
     const doc = getDocMeta(film, "storyboard");
-    if (!doc && existsSync(join(film, "storyboard.json"))) filmFiles.push(["storyboard.json", readFileSync(join(film, "storyboard.json"))]);
+    // A registered film is rendered from its document; only a scratch film
+    // falls back to the JSON file. The two are never mixed.
+    if (!doc && !hasProjectDatabase(film) && existsSync(join(film, "storyboard.json"))) filmFiles.push(["storyboard.json", readFileSync(join(film, "storyboard.json"))]);
     const voiceDoc = getDocMeta(film, "voice");
     // The timing of the voice is a picture input: a retime moves the captions. The body, not just its
     // version, is hashed per segment, so a change at 60 s does not invalidate the first minute.

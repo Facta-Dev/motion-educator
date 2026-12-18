@@ -63,8 +63,14 @@ export function numberClaims(text) {
   return numberTokens(String(text ?? "").replace(VERSION, " ").replace(REFERENCE, " ").replace(SIZE, " "));
 }
 const MAGNITUDE = /\b(juta|ribu|ratus|persen|miliar|mill[oó]n(?:es)?|mil|cien(?:tos)?|million|thousand|hundred|percent|billion)\b/i;
+// A small number written out ("Four of them") is a claim too. It warns rather
+// than errors: "one" and "two" are also ordinary prose ("one picture").
+const SMALL_NUMBER = /\b(zero|one|two|three|four|five|six|seven|eight|nine|ten|cero|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\b/i;
 export function statesNumber(text) {
   return numberClaims(text).length > 0 || MAGNITUDE.test(String(text ?? ""));
+}
+export function statesNumberWord(text) {
+  return SMALL_NUMBER.test(String(text ?? ""));
 }
 
 // ── The language a line is written in ──────────────────────────────────────
@@ -76,6 +82,13 @@ const STOPWORDS = {
   en: new Set("the a an of to and in is are was were that this with for on as at by from it its be been has have had not but or if when how what which who why where can could should would will may might do does did more most than then there these those their they we you your our my he she his her one two three four five about after before into over under between because while also just only very no use using used make makes".split(" ")),
   es: new Set("el la los las de del que y en un una unos unas por con para es son su sus lo como más pero sin sobre entre cuando muy ya hay este esta estos estas ese esa esos esas ser está están desde hasta porque aunque también solo puede pueden tiene tienen hace hacer donde dónde cual cuál cómo qué quien quién cuándo cuanto cuánto no se le les me te nos fue era han ha cada todo toda todos todas otro otra mientras después antes bajo contra".split(" ")),
 };
+// A lowercase particle inside a name ("de la Cruz", "van der Berg") is a name,
+// not evidence of another language. A capital within two tokens marks it.
+const NAME_PARTICLES = new Set(["de", "del", "la", "las", "los", "van", "von", "da", "di", "der", "den"]);
+const startsCapital = (raw) => /^[^\p{L}]*\p{Lu}/u.test(raw ?? "");
+const inName = (raw, index, tokens) =>
+  NAME_PARTICLES.has(raw.toLowerCase())
+  && tokens.some((near, at) => at !== index && Math.abs(at - index) <= 2 && startsCapital(near));
 export function languageLeak(text, language) {
   if (language !== "en" && language !== "es") return null;
   const source = String(text ?? "");
@@ -84,15 +97,17 @@ export function languageLeak(text, language) {
     .replace(/https?:\/\/\S+/gi, " ")
     .replace(/\S*(?:[_/@{}<>[\]|~^])\S*/g, " ")
     .replace(/\b\w*\d\w*\b/g, " ");
+  const tokens = cleaned.split(/\s+/);
   let own = 0;
   let theirs = 0;
   let sample = null;
-  for (const raw of cleaned.split(/\s+/)) {
+  for (const [index, raw] of tokens.entries()) {
     const word = raw.replace(/^[^\p{L}]+|[^\p{L}]+$/gu, "");
     if (word.length < 2) continue;
     const lower = word.toLowerCase();
     // A capital is a proper noun or the first word of a sentence, not a stopword.
     if (raw !== raw.toLowerCase()) continue;
+    if (inName(raw, index, tokens)) continue;
     if (STOPWORDS[language].has(lower)) own++;
     else if (STOPWORDS[other].has(lower)) {
       theirs++;
@@ -138,7 +153,9 @@ const PACK_STATUS = ["pass", "fail", "known_gap", "neutral"];
 const NON_ACTIVE = new Set(["dormant", "conflict"]);
 const PACK_BAD = new Set(["fail", "known_gap"]);
 const NUMBER_WORD = /\b(zero|one|two|three|four|five|six|seven|eight|nine|ten|cero|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\b/gi;
-const PASS_CLAIM = /\b(proves?|proven|passes?|passed|pass|verified|works?|zero errors?|no errors?|0 errors?|demuestra|demuestran|pasa|pasan|aprobado|cero errores|sin errores)\b/i;
+// "works" and "passes" are ordinary production prose ("the camera works as it
+// passes out of frame"): only the claims a script or a caption actually makes.
+const PASS_CLAIM = /\b(proves?|proven|passed|pass|verified|zero errors?|no errors?|0 errors?|demuestra|demuestran|pasa|pasan|aprobado|cero errores|sin errores)\b/i;
 export function promiseCounts(text) {
   return [...numberClaims(text), ...(String(text ?? "").match(NUMBER_WORD) ?? []).map((word) => word.toLowerCase())];
 }
@@ -214,6 +231,9 @@ export function checkStoryboard(sb, { take = null, template = null } = {}) {
       if (wpm < slow || wpm > fast) warn("script", `the take runs at ${wpm.toFixed(0)} words a minute (explaining sits between ${slow} and ${fast}): ${wpm > fast ? "it will feel rushed" : "it will drag"}`);
       if (take.agreement != null && take.agreement < 0.9) warn("script", `only ${(take.agreement * 100).toFixed(0)}% of the script aligned with the take: listen to ${(take.missed ?? []).slice(0, 8).join(", ")}`);
     }
+    // The cuts are placed on word times shared out by word length, not heard
+    // from the audio: the review has to say someone listened to the take.
+    if (cutToTake && take.estimated) warn("storyboard", "the take's word times were estimated from the script, not transcribed: the cuts are approximate — listen to the take before shipping, and record that in the review");
     // On screen, the narration's own words again: harder to follow, not easier.
     if (!portrait) for (const shot of sb.shots ?? []) if (shot.voice && shot.caption && plain(shot.caption).toLowerCase() === plain(shot.voice).toLowerCase() && count(plain(shot.caption)) > 5) warn(`shot ${shot.id}`, "the caption repeats the spoken line word for word: make it the key phrase (three or four words), or leave it out");
   }
@@ -314,6 +334,7 @@ export function checkStoryboard(sb, { take = null, template = null } = {}) {
       }
       // A number is a claim, whether said, captioned or drawn; a version token is not.
       if (statesNumber(shot.voice) && !(shot.facts?.length > 0)) err(where, "the spoken line states a number but the shot cites no fact");
+      else if (statesNumberWord(shot.voice) && !(shot.facts?.length > 0)) warn(where, "the spoken line states a number in words but the shot cites no fact: cite the row that carries it, or say it another way");
     }
     // Captions are read, so they get a reading-speed check. (A shot with no caption shows its spoken line instead.)
     if (shot.caption) {
@@ -324,6 +345,7 @@ export function checkStoryboard(sb, { take = null, template = null } = {}) {
       else if (speed > READING.warn) warn(where, `caption needs ${speed.toFixed(0)} characters a second (comfortable is under ${READING.warn})`);
       // A number on screen is a claim: it has to point at a fact.
       if (statesNumber(text) && !(shot.facts?.length > 0)) err(where, "the caption states a number but the shot cites no fact");
+      else if (statesNumberWord(text) && !(shot.facts?.length > 0)) warn(where, "the caption states a number in words but the shot cites no fact: cite the row that carries it, or say it another way");
     }
     for (const id of shot.facts ?? []) {
       if (!facts.has(id)) err(where, `cites fact "${id}", which is not in the fact sheet`);
@@ -338,6 +360,8 @@ export function checkStoryboard(sb, { take = null, template = null } = {}) {
       if (statesNumber(text) && !(shot.facts?.length > 0)) {
         const token = numberClaims(text)[0];
         err(where, `the ${field} states a number${token ? ` ("${token}")` : ""} but the shot cites no fact`);
+      } else if (statesNumberWord(text) && !(shot.facts?.length > 0)) {
+        warn(where, `the ${field} states a number in words but the shot cites no fact: cite the row that carries it, or say it another way`);
       }
     }
     for (const [field, text] of [["voice", shot.voice], ["caption", shot.caption]]) {
@@ -345,7 +369,9 @@ export function checkStoryboard(sb, { take = null, template = null } = {}) {
       if (leak) err(where, `the ${field} looks ${leak.language === "en" ? "English" : "Spanish"} in a film written in ${sb.language} ("${leak.word}"): write it in ${sb.language}`);
     }
     // A claim of success may not lean on a fact the pack records as failed or as a known gap.
-    const claimedPass = PASS_CLAIM.test([shot.voice, shot.caption, ...visualTexts(shot).map(([, text]) => text)].filter(Boolean).join(" "));
+    // Only what a viewer hears or reads is checked: production prose in "screen"
+    // and in frame notes ("the camera works…") is not a claim about the film.
+    const claimedPass = PASS_CLAIM.test([shot.voice, shot.caption, ...visualClaims(shot).map(([, text]) => text)].filter(Boolean).join(" "));
     if (claimedPass) {
       const failed = (shot.facts ?? []).map((id) => facts.get(id)).filter((fact) => fact && PACK_BAD.has(fact.pack_status));
       if (failed.length) err(where, `claims that it works while fact ${failed[0].id} has pack_status "${failed[0].pack_status}": say what failed, or drop the claim`);

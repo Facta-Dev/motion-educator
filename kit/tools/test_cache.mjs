@@ -209,6 +209,40 @@ test("a voice line outside the window does not invalidate other segments", () =>
   for (let i = 0; i < 15; i++) assert.equal(after[i], before[i], `segment ${i} should not change`);
 });
 
+test("a caption style, subtitle or act change invalidates every segment", () => {
+  const board = film();
+  board.acts = [
+    { id: "a1", title: "Hook", rail: true },
+    { id: "a2", title: "Why", rail: true },
+  ];
+  board.captions = "pill";
+  board.subtitles = false;
+  const before = keysOf(board);
+  const changes = [
+    (b) => (b.captions = "pop"),
+    (b) => (b.subtitles = true),
+    (b) => (b.acts[0].title = "The hook"),
+    (b) => (b.acts[1].rail = false),
+  ];
+  for (const change of changes) {
+    const changed = structuredClone(board);
+    change(changed);
+    const after = keysOf(changed);
+    assert.ok(after.every((key, i) => key !== before[i]), "every segment key must change");
+  }
+});
+
+test("facts and music are not per-segment picture inputs", () => {
+  const board = film();
+  board.facts = [{ id: "f1", claim: "One thing.", source: "a source" }];
+  board.music = { bpm: 120 };
+  const before = keysOf(board);
+  const changed = structuredClone(board);
+  changed.facts[0].claim = "Another thing.";
+  changed.music = { bpm: 90 };
+  assert.deepEqual(keysOf(changed), before);
+});
+
 test("segmentFingerprint is stable across a document rewritten with the same values", () => {
   const board = film();
   const reordered = { shots: board.shots.map((shot) => Object.fromEntries(Object.entries(shot).reverse())), ...board };

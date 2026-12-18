@@ -13,6 +13,7 @@ import { basename, join, resolve } from "node:path";
 import { getDoc } from "./store.mjs";
 import { readTemplate } from "./template.mjs";
 import { layoutReport } from "./layout.mjs";
+import { decodeProblems, frameCount } from "./check-rules.mjs";
 import { cli } from "./cli.mjs";
 
 const { positional } = cli();
@@ -38,10 +39,10 @@ const stream = meta.streams?.[0] ?? {};
 const [rateNum, rateDen] = String(stream.r_frame_rate ?? "0/1").split("/").map(Number);
 const fps = rateNum / (rateDen || 1);
 const duration = Number(meta.format?.duration ?? 0);
-const frames = Number.isFinite(Number(stream.nb_frames)) ? Number(stream.nb_frames) : Math.round(duration * fps);
+const { frames, counted, note: frameNote } = frameCount(stream, duration, fps);
 const width = Number(stream.width);
 const height = Number(stream.height);
-log(`picture: ${width}x${height}, ${frames} frames, ${duration.toFixed(3)} s at ${fps} fps${Math.abs(frames - duration * fps) < 1.5 ? "" : "  <- frame count does not match the length"}`);
+log(`picture: ${width}x${height}, ${frames} frames${counted ? "" : " (derived from the length)"}, ${duration.toFixed(3)} s at ${fps} fps${frameNote}`);
 // The picture must be as long as the plan: a timeline that runs on past its last shot shows as a frozen tail.
 const plan = getDoc(film, "storyboard");
 if (plan?.duration && Math.abs(duration - plan.duration) > 1.5 / fps + 0.01) log(`  <- the picture is ${duration.toFixed(3)} s but the storyboard is ${plan.duration.toFixed(3)} s: something in film.js runs past the last shot, or the storyboard changed after the render`);
@@ -75,11 +76,7 @@ log(`${count} contact sheet(s) in ${sheets}: look at every one`);
 // anything moving scores far more.
 const pass = spawnSync("ffmpeg", ["-hide_banner", "-i", picture, "-vf", "fps=10,scale=96:-1:flags=area,format=gray,tblend=all_mode=difference,signalstats,metadata=print:key=lavfi.signalstats.YMAX", "-an", "-f", "null", "-"], { encoding: "utf8" });
 const stderr = pass.stderr ?? "";
-const decodeErrors = stderr
-  .split("\n")
-  .filter((line) => /error while decoding|invalid data|corrupt|moov atom not found|no such file/i.test(line))
-  .slice(0, 8)
-  .join("\n");
+const decodeErrors = decodeProblems(stderr);
 log(decodeErrors ? `decode errors:\n${decodeErrors}` : "decodes cleanly");
 const still = [...stderr.matchAll(/YMAX=([0-9.]+)/g)].map((m, i) => ({ t: (i + 1) / 10, v: Number(m[1]) })).filter((sample) => sample.v <= 2.5);
 const runs = [];

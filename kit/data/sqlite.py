@@ -15,7 +15,7 @@ from pathlib import Path
 from .seed import seed_schemas
 
 DEFAULT_DB = os.environ.get("MOTION_REGISTRY_DB", os.path.expanduser("~/.motion-educator/registry.db"))
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 SCHEMA = (Path(__file__).with_name("schema.sql")).read_text()
 BUSY_RETRIES = 6
 BUSY_DELAY = 0.05
@@ -79,10 +79,6 @@ def connect(path, readonly=False):
     ``SCHEMA_VERSION``; an up-to-date database is opened as it is."""
     path = Path(os.path.expanduser(path))
     existed = path.exists()
-    if readonly and existed:
-        # WAL readers do not wait for a writer and a read-only handle cannot run
-        # the DDL, so a `doc list` under a producer's write lock returns at once.
-        return _open(f"file:{path}?mode=ro", uri=True)
     version = 0
     if existed:
         probe = sqlite3.connect(path)
@@ -90,6 +86,15 @@ def connect(path, readonly=False):
             version = probe.execute("PRAGMA user_version").fetchone()[0]
         finally:
             probe.close()
+    if readonly and existed:
+        # A read-only handle cannot run the DDL, so an older registry is migrated
+        # first by a writable open (which backs up and seeds), then read here.
+        # `status` on a v7 database must not fail because `publications` is new.
+        if version < SCHEMA_VERSION:
+            connect(path).close()
+        # WAL readers do not wait for a writer and a read-only handle cannot run
+        # the DDL, so a `doc list` under a producer's write lock returns at once.
+        return _open(f"file:{path}?mode=ro", uri=True)
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = _open(path)
     conn.execute("PRAGMA journal_mode=WAL")
@@ -113,7 +118,10 @@ def connect(path, readonly=False):
 _ADDED_COLUMNS = {
     "films": {"document_sha256": "TEXT", "rendered_sha256": "TEXT"},
     "reviews": {"storyboard_sha256": "TEXT", "master_sha256": "TEXT",
-                "prompt_sha256": "TEXT", "sampled_shots": "INTEGER"},
+                "prompt_sha256": "TEXT", "sampled_shots": "INTEGER",
+                "kind": "TEXT NOT NULL DEFAULT 'visual'"},
+    "deliveries": {"storyboard_sha256": "TEXT", "master_sha256": "TEXT"},
+    "runs": {"finished_at": "TEXT"},
 }
 
 
@@ -342,6 +350,10 @@ class SqliteStore:
         return self.conn.execute(
             f"""SELECT p.slug AS project, f.*,
                   (SELECT verdict FROM reviews r WHERE r.film_id=f.id ORDER BY round DESC, id DESC LIMIT 1) AS verdict,
+                  (SELECT storyboard_sha256 FROM reviews r WHERE r.film_id=f.id AND r.verdict='SHIP'
+                     ORDER BY round DESC, id DESC LIMIT 1) AS ship_storyboard_sha256,
+                  (SELECT master_sha256 FROM reviews r WHERE r.film_id=f.id AND r.verdict='SHIP'
+                     ORDER BY round DESC, id DESC LIMIT 1) AS ship_master_sha256,
                   (SELECT count(*) FROM deliveries d WHERE d.film_id=f.id) AS deliveries,
                   (SELECT count(*) FROM publications pub WHERE pub.film_id=f.id) AS publications
                 FROM films f JOIN projects p ON p.id=f.project_id {where}
@@ -362,17 +374,17 @@ class SqliteStore:
 
     def upsert_review(self, film_id, round, verdict, summary, findings, reviewer,
                       created_at, storyboard_sha256=None, master_sha256=None,
-                      prompt_sha256=None, sampled_shots=None):
+                      prompt_sha256=None, sampled_shots=None, kind="visual"):
         self.conn.execute(
-            """INSERT INTO reviews (film_id, round, verdict, summary, findings_json, reviewer,
+            """INSERT INTO reviews (film_id, round, verdict, kind, summary, findings_json, reviewer,
                  storyboard_sha256, master_sha256, prompt_sha256, sampled_shots, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(film_id, round, verdict) DO UPDATE SET
-                 summary=excluded.summary, findings_json=excluded.findings_json,
+                 kind=excluded.kind, summary=excluded.summary, findings_json=excluded.findings_json,
                  reviewer=excluded.reviewer, storyboard_sha256=excluded.storyboard_sha256,
                  master_sha256=excluded.master_sha256, prompt_sha256=excluded.prompt_sha256,
                  sampled_shots=excluded.sampled_shots""",
-            (film_id, round, verdict, summary, findings, reviewer, storyboard_sha256,
+            (film_id, round, verdict, kind, summary, findings, reviewer, storyboard_sha256,
              master_sha256, prompt_sha256, sampled_shots, created_at),
         )
 
@@ -387,6 +399,18 @@ class SqliteStore:
             where, params = "film_id=? AND verdict=?", [film_id, verdict]
         return self.conn.execute(
             f"SELECT * FROM reviews WHERE {where} ORDER BY round DESC, id DESC LIMIT 1", params
+        ).fetchone()
+
+    def latest_delivery(self, film_id):
+        return self.conn.execute(
+            "SELECT * FROM deliveries WHERE film_id=? ORDER BY delivered_at DESC, id DESC LIMIT 1",
+            (film_id,),
+        ).fetchone()
+
+    def latest_publication(self, film_id):
+        return self.conn.execute(
+            "SELECT * FROM publications WHERE film_id=? ORDER BY published_at DESC, id DESC LIMIT 1",
+            (film_id,),
         ).fetchone()
 
     def upsert_publication(self, film_id, platform, url, published_at, note):
@@ -411,11 +435,15 @@ class SqliteStore:
             params,
         ).fetchall()
 
-    def upsert_delivery(self, film_id, destination, note, delivered_at):
+    def upsert_delivery(self, film_id, destination, note, delivered_at,
+                        storyboard_sha256=None, master_sha256=None):
         self.conn.execute(
-            """INSERT INTO deliveries (film_id, destination, note, delivered_at) VALUES (?,?,?,?)
-               ON CONFLICT(film_id, destination) DO UPDATE SET note=excluded.note, delivered_at=excluded.delivered_at""",
-            (film_id, destination, note, delivered_at),
+            """INSERT INTO deliveries (film_id, destination, storyboard_sha256, master_sha256, note, delivered_at)
+               VALUES (?,?,?,?,?,?)
+               ON CONFLICT(film_id, destination) DO UPDATE SET
+                 storyboard_sha256=excluded.storyboard_sha256, master_sha256=excluded.master_sha256,
+                 note=excluded.note, delivered_at=excluded.delivered_at""",
+            (film_id, destination, storyboard_sha256, master_sha256, note, delivered_at),
         )
 
     def upsert_run(self, film_id, stage, status, note, created_at):
@@ -425,13 +453,15 @@ class SqliteStore:
             (film_id, stage, status, note, created_at),
         )
 
-    def upsert_run_state(self, film_id, stage, status, note, state_json, created_at):
+    def upsert_run_state(self, film_id, stage, status, note, state_json, created_at,
+                         finished_at=None):
         self.conn.execute(
-            """INSERT INTO runs (film_id, stage, status, note, state_json, created_at)
-               VALUES (?,?,?,?,?,?)
+            """INSERT INTO runs (film_id, stage, status, note, state_json, created_at, finished_at)
+               VALUES (?,?,?,?,?,?,?)
                ON CONFLICT(film_id, stage, note) DO UPDATE SET
-                 status=excluded.status, state_json=excluded.state_json""",
-            (film_id, stage, status, note, state_json, created_at),
+                 status=excluded.status, state_json=COALESCE(excluded.state_json, runs.state_json),
+                 finished_at=excluded.finished_at""",
+            (film_id, stage, status, note, state_json, created_at, finished_at),
         )
 
     # -- film documents ---------------------------------------------------
@@ -513,6 +543,22 @@ class SqliteStore:
         return self.conn.execute(
             "SELECT * FROM plan_episodes WHERE project_id=? AND season=? AND code=?",
             (project_id, season, code),
+        ).fetchone()
+
+    def plan_episode_for_film(self, project_id, slug, episode):
+        """The plan row a film belongs to: by episode code first, then by slug."""
+        if episode is not None:
+            row = self.conn.execute(
+                "SELECT * FROM plan_episodes WHERE project_id=? AND code IN (?,?) "
+                "ORDER BY season DESC, code LIMIT 1",
+                (project_id, f"E{episode:02d}", f"B{episode:02d}"),
+            ).fetchone()
+            if row:
+                return row
+        return self.conn.execute(
+            "SELECT * FROM plan_episodes WHERE project_id=? AND (slug=? OR ? LIKE slug || '-%') "
+            "ORDER BY season DESC, code LIMIT 1",
+            (project_id, slug, slug),
         ).fetchone()
 
     def insert_plan_episode(self, project_id, season, code, track, slug, title, promise,

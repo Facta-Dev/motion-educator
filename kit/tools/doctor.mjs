@@ -4,11 +4,11 @@
 //
 // Exit code 1 when something a film needs is missing. Things marked "optional" only limit what you can do.
 import { execFileSync, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { kitDigest } from "./kit-digest.mjs";
 
 const kit = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const workspace = dirname(kit);
@@ -26,19 +26,6 @@ const run = (cmd, args) => {
 
 console.log("Motion Educator: environment check");
 // One kit identity: the version and a digest of the tool layer, so two checkouts cannot be mixed silently.
-const kitDigest = (root) => {
-  const hash = createHash("md5");
-  const walk = (dir) => {
-    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-      if (entry.name === "node_modules" || entry.name === "lib" || entry.name === ".DS_Store") continue;
-      const path = join(dir, entry.name);
-      if (entry.isDirectory()) walk(path);
-      else if (entry.isFile()) hash.update(relative(root, path)).update(readFileSync(path));
-    }
-  };
-  walk(root);
-  return hash.digest("hex");
-};
 let version = "?";
 try {
   version = JSON.parse(readFileSync(join(workspace, "package.json"), "utf8")).version ?? "?";

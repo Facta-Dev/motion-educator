@@ -16,7 +16,7 @@ kit/domain/knowledge.py  chunking, SHA-256 index plan, RRF — no SQL
 kit/domain/ports.py      KnowledgeRepository, EmbeddingProvider, EmbeddingError
 kit/data/sqlite.py       SqliteStore implements every knowledge query
 kit/data/ollama.py       OllamaEmbeddings: POST /api/embed, L2 normalization
-kit/data/schema.sql      knowledge_* DDL and FTS5 triggers (user_version = 8)
+kit/data/schema.sql      knowledge_* DDL and FTS5 triggers (user_version = 9)
 ```
 
 No SQL outside `kit/data`; the domain never imports `sqlite3`. Embedding
